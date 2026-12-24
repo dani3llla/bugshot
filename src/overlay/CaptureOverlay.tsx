@@ -1,0 +1,516 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import bugshotLogo from '../assets/bugshot-logo.jpg';
+import { normalizeRect } from '../shared/renderer2d';
+import type {
+  OverlayDisplaySnapshot,
+  OverlaySessionData,
+  Point,
+  Rect,
+} from '../shared/types';
+
+function rgbToHex(r: number, g: number, b: number): string {
+  return (
+    '#' +
+    [r, g, b]
+      .map((v) => v.toString(16).padStart(2, '0'))
+      .join('')
+      .toUpperCase()
+  );
+}
+
+interface ViewportPlacement {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+function computePlacement(
+  vw: number,
+  vh: number,
+  imgW: number,
+  imgH: number,
+  isOwnDisplay: boolean,
+): ViewportPlacement {
+  if (isOwnDisplay) {
+    return { x: 0, y: 0, width: vw, height: vh };
+  }
+  const scale = Math.min(vw / Math.max(1, imgW), vh / Math.max(1, imgH));
+  const width = Math.round(imgW * scale);
+  const height = Math.round(imgH * scale);
+  return {
+    x: Math.round((vw - width) / 2),
+    y: Math.round((vh - height) / 2),
+    width,
+    height,
+  };
+}
+
+export const CaptureOverlay: React.FC = () => {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const imgRef = useRef<HTMLImageElement | null>(null);
+  const offscreenRef = useRef<HTMLCanvasElement | null>(null);
+
+  const [session, setSession] = useState<OverlaySessionData | null>(null);
+  const [viewedDisplayId, setViewedDisplayId] = useState<number | null>(null);
+  const [imageReadyTick, setImageReadyTick] = useState(0);
+  const [pointerInside, setPointerInside] = useState(false);
+  const [cursor, setCursor] = useState<Point>({ x: -100, y: -100 });
+  const [dragStart, setDragStart] = useState<Point | null>(null);
+  const [selection, setSelection] = useState<Rect | null>(null);
+
+  const activeDisplay: OverlayDisplaySnapshot | null = useMemo(() => {
+    if (!session || session.displays.length === 0) return null;
+    const id = viewedDisplayId ?? session.ownDisplayId;
+    return session.displays.find((d) => d.displayId === id) ?? session.displays[0];
+  }, [session, viewedDisplayId]);
+
+  const isOwnDisplay = Boolean(
+    session && activeDisplay && activeDisplay.displayId === session.ownDisplayId,
+  );
+
+  // Receive multi-monitor session data
+  useEffect(() => {
+    let mounted = true;
+    const applySession = (data: OverlaySessionData | null) => {
+      if (!mounted || !data || data.displays.length === 0) return;
+      setSession(data);
+      setViewedDisplayId((prev) => prev ?? data.ownDisplayId);
+    };
+
+    void window.bugshot.getOverlaySession().then(applySession);
+    const unsubscribe = window.bugshot.onOverlaySessionReady(applySession);
+    return () => {
+      mounted = false;
+      unsubscribe();
+    };
+  }, []);
+
+  // Load frozen screenshot image whenever activeDisplay changes
+  useEffect(() => {
+    if (!activeDisplay) return;
+    let cancelled = false;
+    const img = new Image();
+    img.onload = () => {
+      if (cancelled) return;
+      imgRef.current = img;
+      const off = document.createElement('canvas');
+      off.width = img.width;
+      off.height = img.height;
+      const octx = off.getContext('2d', { willReadFrequently: true });
+      octx?.drawImage(img, 0, 0);
+      offscreenRef.current = off;
+      setImageReadyTick((n) => n + 1);
+    };
+    img.src = activeDisplay.imageDataUrl;
+    return () => {
+      cancelled = true;
+    };
+  }, [activeDisplay]);
+
+  const switchDisplay = useCallback((displayId: number) => {
+    setViewedDisplayId(displayId);
+    setDragStart(null);
+    setSelection(null);
+  }, []);
+
+  const viewportToImageRect = useCallback(
+    (vpRect: Rect): Rect | null => {
+      if (!activeDisplay) return null;
+      const vw = window.innerWidth;
+      const vh = window.innerHeight;
+      const p = computePlacement(
+        vw,
+        vh,
+        activeDisplay.imageWidth,
+        activeDisplay.imageHeight,
+        isOwnDisplay,
+      );
+      const x1 = Math.max(p.x, Math.min(p.x + p.width, vpRect.x));
+      const y1 = Math.max(p.y, Math.min(p.y + p.height, vpRect.y));
+      const x2 = Math.max(p.x, Math.min(p.x + p.width, vpRect.x + vpRect.width));
+      const y2 = Math.max(p.y, Math.min(p.y + p.height, vpRect.y + vpRect.height));
+      const w = x2 - x1;
+      const h = y2 - y1;
+      if (w < 2 || h < 2) return null;
+
+      const scaleX = activeDisplay.imageWidth / Math.max(1, p.width);
+      const scaleY = activeDisplay.imageHeight / Math.max(1, p.height);
+      return {
+        x: Math.round((x1 - p.x) * scaleX),
+        y: Math.round((y1 - p.y) * scaleY),
+        width: Math.round(w * scaleX),
+        height: Math.round(h * scaleY),
+      };
+    },
+    [activeDisplay, isOwnDisplay],
+  );
+
+  // Keyboard shortcuts: Esc cancel, Enter confirm, Tab / 1-9 switch displays
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        void window.bugshot.cancelRegionSelection();
+        return;
+      }
+      if (e.key === 'Enter' && selection && activeDisplay) {
+        e.preventDefault();
+        const imgRect = viewportToImageRect(selection);
+        if (imgRect) {
+          void window.bugshot.completeRegionSelection({
+            displayId: activeDisplay.displayId,
+            rect: imgRect,
+          });
+        }
+        return;
+      }
+      if (session && session.displays.length > 1) {
+        if (e.key === 'Tab') {
+          e.preventDefault();
+          const idx = session.displays.findIndex(
+            (d) => d.displayId === activeDisplay?.displayId,
+          );
+          const next = session.displays[(idx + 1) % session.displays.length];
+          switchDisplay(next.displayId);
+          return;
+        }
+        const num = Number(e.key);
+        if (num >= 1 && num <= session.displays.length) {
+          e.preventDefault();
+          switchDisplay(session.displays[num - 1].displayId);
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [selection, activeDisplay, session, switchDisplay, viewportToImageRect]);
+
+  // Draw frozen screen, scrim, crosshair, selection, and pixel loupe
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    const img = imgRef.current;
+    const offscreen = offscreenRef.current;
+    if (!canvas || !img || !activeDisplay) return;
+
+    const dpr = window.devicePixelRatio || 1;
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    if (canvas.width !== Math.round(vw * dpr) || canvas.height !== Math.round(vh * dpr)) {
+      canvas.width = Math.round(vw * dpr);
+      canvas.height = Math.round(vh * dpr);
+    }
+
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    const p = computePlacement(
+      vw,
+      vh,
+      activeDisplay.imageWidth,
+      activeDisplay.imageHeight,
+      isOwnDisplay,
+    );
+
+    ctx.save();
+    ctx.scale(dpr, dpr);
+
+    // 1. Backdrop + frozen desktop image
+    ctx.fillStyle = '#07090f';
+    ctx.fillRect(0, 0, vw, vh);
+    ctx.drawImage(img, p.x, p.y, p.width, p.height);
+
+    // 2. Dimmed overlay scrim
+    ctx.fillStyle = 'rgba(7, 10, 18, 0.52)';
+    ctx.fillRect(0, 0, vw, vh);
+
+    // 3. Crosshair guide lines when pointer is on this monitor
+    if (pointerInside && !selection && cursor.x >= 0 && cursor.y >= 0) {
+      ctx.strokeStyle = 'rgba(129, 140, 248, 0.45)';
+      ctx.lineWidth = 1;
+      ctx.setLineDash([4, 4]);
+      ctx.beginPath();
+      ctx.moveTo(cursor.x + 0.5, 0);
+      ctx.lineTo(cursor.x + 0.5, vh);
+      ctx.moveTo(0, cursor.y + 0.5);
+      ctx.lineTo(vw, cursor.y + 0.5);
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
+
+    // 4. Crystal-clear selection cutout
+    if (selection && selection.width > 1 && selection.height > 1) {
+      const { x, y, width, height } = selection;
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(x, y, width, height);
+      ctx.clip();
+      ctx.drawImage(img, p.x, p.y, p.width, p.height);
+      ctx.restore();
+
+      ctx.strokeStyle = '#818cf8';
+      ctx.lineWidth = 2;
+      ctx.strokeRect(x + 0.5, y + 0.5, width - 1, height - 1);
+
+      const handleSize = 7;
+      ctx.fillStyle = '#ffffff';
+      ctx.strokeStyle = '#4f46e5';
+      ctx.lineWidth = 1.5;
+      const corners = [
+        [x, y],
+        [x + width, y],
+        [x, y + height],
+        [x + width, y + height],
+      ];
+      for (const [cx, cy] of corners) {
+        ctx.fillRect(cx - handleSize / 2, cy - handleSize / 2, handleSize, handleSize);
+        ctx.strokeRect(cx - handleSize / 2, cy - handleSize / 2, handleSize, handleSize);
+      }
+
+      const physW = Math.round((width / Math.max(1, p.width)) * activeDisplay.imageWidth);
+      const physH = Math.round((height / Math.max(1, p.height)) * activeDisplay.imageHeight);
+      const label = `${physW} × ${physH} px`;
+      ctx.font = '600 12px "Inter", "Segoe UI", system-ui, sans-serif';
+      const tw = ctx.measureText(label).width;
+      const pillW = tw + 18;
+      const pillH = 26;
+      const pillX = Math.max(8, Math.min(vw - pillW - 8, x));
+      const pillY = y >= pillH + 10 ? y - pillH - 8 : Math.min(vh - pillH - 8, y + height + 8);
+
+      ctx.fillStyle = 'rgba(15, 18, 28, 0.92)';
+      ctx.beginPath();
+      ctx.roundRect(pillX, pillY, pillW, pillH, 7);
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(129, 140, 248, 0.55)';
+      ctx.lineWidth = 1;
+      ctx.stroke();
+
+      ctx.fillStyle = '#f8fafc';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(label, pillX + 9, pillY + pillH / 2 + 0.5);
+    }
+
+    // 5. Pixel Magnifier Loupe following cursor (only when pointer is inside this overlay)
+    if (pointerInside && offscreen && cursor.x >= p.x && cursor.y >= p.y && cursor.x <= p.x + p.width && cursor.y <= p.y + p.height) {
+      const loupeSize = 128;
+      const zoom = 8;
+      const sampleCount = loupeSize / zoom;
+      const ratioX = activeDisplay.imageWidth / Math.max(1, p.width);
+      const ratioY = activeDisplay.imageHeight / Math.max(1, p.height);
+      const srcX = Math.floor((cursor.x - p.x) * ratioX);
+      const srcY = Math.floor((cursor.y - p.y) * ratioY);
+
+      const offset = 22;
+      let lx = cursor.x + offset;
+      let ly = cursor.y + offset;
+      if (lx + loupeSize + 12 > vw) lx = cursor.x - loupeSize - offset;
+      if (ly + loupeSize + 52 > vh) ly = cursor.y - loupeSize - 52 - offset;
+      lx = Math.max(10, lx);
+      ly = Math.max(68, ly);
+
+      ctx.save();
+      ctx.shadowColor = 'rgba(0,0,0,0.55)';
+      ctx.shadowBlur = 20;
+      ctx.fillStyle = 'rgba(13, 16, 25, 0.96)';
+      ctx.beginPath();
+      ctx.roundRect(lx - 4, ly - 4, loupeSize + 8, loupeSize + 44, 12);
+      ctx.fill();
+      ctx.shadowColor = 'transparent';
+      ctx.strokeStyle = 'rgba(148, 163, 184, 0.28)';
+      ctx.lineWidth = 1;
+      ctx.stroke();
+
+      ctx.save();
+      ctx.beginPath();
+      ctx.roundRect(lx, ly, loupeSize, loupeSize, 8);
+      ctx.clip();
+      ctx.fillStyle = '#09090b';
+      ctx.fillRect(lx, ly, loupeSize, loupeSize);
+      ctx.imageSmoothingEnabled = false;
+      ctx.drawImage(
+        offscreen,
+        srcX - sampleCount / 2,
+        srcY - sampleCount / 2,
+        sampleCount,
+        sampleCount,
+        lx,
+        ly,
+        loupeSize,
+        loupeSize,
+      );
+
+      ctx.strokeStyle = 'rgba(255,255,255,0.08)';
+      ctx.lineWidth = 1;
+      for (let g = 1; g < sampleCount; g++) {
+        const pos = g * zoom;
+        ctx.beginPath();
+        ctx.moveTo(lx + pos, ly);
+        ctx.lineTo(lx + pos, ly + loupeSize);
+        ctx.moveTo(lx, ly + pos);
+        ctx.lineTo(lx + loupeSize, ly + pos);
+        ctx.stroke();
+      }
+
+      const mid = Math.floor(sampleCount / 2) * zoom;
+      ctx.strokeStyle = '#fb7185';
+      ctx.lineWidth = 1.5;
+      ctx.strokeRect(lx + mid, ly + mid, zoom, zoom);
+      ctx.restore();
+
+      let hex = '#000000';
+      const octx = offscreen.getContext('2d', { willReadFrequently: true });
+      if (octx && srcX >= 0 && srcY >= 0 && srcX < offscreen.width && srcY < offscreen.height) {
+        const px = octx.getImageData(srcX, srcY, 1, 1).data;
+        hex = rgbToHex(px[0], px[1], px[2]);
+      }
+
+      ctx.fillStyle = hex;
+      ctx.beginPath();
+      ctx.roundRect(lx + 4, ly + loupeSize + 10, 18, 18, 4);
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(255,255,255,0.35)';
+      ctx.stroke();
+
+      ctx.font = '600 11px "JetBrains Mono", "Consolas", monospace';
+      ctx.fillStyle = '#e2e8f0';
+      ctx.textBaseline = 'top';
+      ctx.fillText(hex, lx + 28, ly + loupeSize + 8);
+      ctx.fillStyle = '#94a3b8';
+      ctx.font = '500 10px "JetBrains Mono", "Consolas", monospace';
+      ctx.fillText(`${srcX}, ${srcY}`, lx + 28, ly + loupeSize + 21);
+      ctx.restore();
+    }
+
+    ctx.restore();
+  }, [activeDisplay, isOwnDisplay, imageReadyTick, pointerInside, cursor, selection]);
+
+  const handleMouseDown = (e: React.MouseEvent) => {
+    if (e.button === 2) {
+      void window.bugshot.cancelRegionSelection();
+      return;
+    }
+    if (e.button !== 0) return;
+    if (session) {
+      void window.bugshot.focusOverlayDisplay(session.ownDisplayId);
+    }
+    const pt = { x: e.clientX, y: e.clientY };
+    setPointerInside(true);
+    setDragStart(pt);
+    setSelection({ x: pt.x, y: pt.y, width: 0, height: 0 });
+  };
+
+  const handleMouseMove = (e: React.MouseEvent) => {
+    const pt = { x: e.clientX, y: e.clientY };
+    setPointerInside(true);
+    setCursor(pt);
+    if (dragStart) {
+      setSelection(normalizeRect(dragStart.x, dragStart.y, pt.x, pt.y));
+    }
+  };
+
+  const handleMouseUp = (e: React.MouseEvent) => {
+    if (!dragStart || e.button !== 0 || !activeDisplay) return;
+    const finalRect = normalizeRect(dragStart.x, dragStart.y, e.clientX, e.clientY);
+    setDragStart(null);
+    const imgRect = viewportToImageRect(finalRect);
+    if (imgRect && imgRect.width >= 6 && imgRect.height >= 6) {
+      void window.bugshot.completeRegionSelection({
+        displayId: activeDisplay.displayId,
+        rect: imgRect,
+      });
+    } else {
+      setSelection(null);
+    }
+  };
+
+  const displays = session?.displays ?? [];
+
+  return (
+    <div
+      className="overlay-root"
+      onMouseEnter={() => {
+        setPointerInside(true);
+        if (session) {
+          void window.bugshot.focusOverlayDisplay(session.ownDisplayId);
+        }
+      }}
+      onMouseLeave={() => {
+        if (!dragStart) {
+          setPointerInside(false);
+        }
+      }}
+      onContextMenu={(e) => {
+        e.preventDefault();
+        void window.bugshot.cancelRegionSelection();
+      }}
+    >
+      <canvas
+        ref={canvasRef}
+        className="overlay-canvas"
+        onMouseDown={handleMouseDown}
+        onMouseMove={handleMouseMove}
+        onMouseUp={handleMouseUp}
+      />
+
+      <div
+        className="overlay-hud"
+        onMouseDown={(e) => e.stopPropagation()}
+        onMouseUp={(e) => e.stopPropagation()}
+      >
+        <span className="overlay-brand">
+          <img src={bugshotLogo} alt="BugShot" className="overlay-logo-img" />
+          BugShot
+        </span>
+
+        {displays.length > 1 && (
+          <div className="overlay-display-switcher" title="Alternar tela (Tab ou teclas 1-9)">
+            {displays.map((d) => {
+              const isSelected = activeDisplay?.displayId === d.displayId;
+              return (
+                <button
+                  key={d.displayId}
+                  type="button"
+                  className={`overlay-display-pill ${isSelected ? 'active' : ''}`}
+                  onClick={() => switchDisplay(d.displayId)}
+                >
+                  {d.label}
+                </button>
+              );
+            })}
+          </div>
+        )}
+
+        <span className="overlay-hint">
+          {displays.length > 1 ? (
+            <>
+              Arraste ou mova entre telas · <kbd>Tab</kbd> alternar · <kbd>Esc</kbd> cancelar
+            </>
+          ) : (
+            <>
+              Arraste para capturar região · <kbd>Esc</kbd> cancelar
+            </>
+          )}
+        </span>
+
+        <button
+          type="button"
+          className="overlay-btn"
+          onClick={() => {
+            if (activeDisplay) {
+              void window.bugshot.triggerFullscreenFromOverlay(activeDisplay.displayId);
+            }
+          }}
+        >
+          Tela Inteira
+        </button>
+        <button
+          type="button"
+          className="overlay-btn overlay-btn-danger"
+          onClick={() => void window.bugshot.cancelRegionSelection()}
+        >
+          Cancelar
+        </button>
+      </div>
+    </div>
+  );
+};
