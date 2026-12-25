@@ -24,6 +24,9 @@ const api: BugShotApi = {
   getCapture: (id: string) => ipcRenderer.invoke('workspace:get', id),
   saveCaptureEdits: (payload) => ipcRenderer.invoke('workspace:save-edits', payload),
   deleteCapture: (id: string) => ipcRenderer.invoke('workspace:delete', id),
+  deleteCaptures: (ids: string[]) => ipcRenderer.invoke('workspace:delete-many', ids),
+  exportCapturesToFolder: (ids: string[]) =>
+    ipcRenderer.invoke('workspace:export-batch', ids),
   openCapturesFolder: () => ipcRenderer.invoke('workspace:open-folder'),
 
   copyImageDataUrl: (dataUrl: string) => ipcRenderer.invoke('clipboard:copy-image', dataUrl),
@@ -34,6 +37,8 @@ const api: BugShotApi = {
     ipcRenderer.invoke('settings:update', patch),
   resetSettings: () => ipcRenderer.invoke('settings:reset'),
   pickCapturesFolder: () => ipcRenderer.invoke('settings:pick-folder'),
+  setShortcutRecording: (active: boolean) =>
+    ipcRenderer.invoke('settings:set-shortcut-recording', active),
 
   getUpdateState: () => ipcRenderer.invoke('updates:get-state'),
   checkForUpdates: () => ipcRenderer.invoke('updates:check'),
@@ -47,6 +52,11 @@ const api: BugShotApi = {
   quitApp: () => ipcRenderer.invoke('app:quit'),
 
   getOverlaySession: () => ipcRenderer.invoke('overlay:get-session'),
+  getOverlayDisplayImage: (displayId: number) =>
+    ipcRenderer.invoke('overlay:get-display-image', displayId),
+  notifyOverlayRendererReady: () => ipcRenderer.send('overlay:renderer-ready'),
+  notifyOverlayPainted: (sessionId: number) =>
+    ipcRenderer.send('overlay:painted', sessionId),
   completeRegionSelection: (payload: { displayId: number; rect: Rect }) =>
     ipcRenderer.invoke('overlay:complete-region', payload),
   triggerFullscreenFromOverlay: (displayId: number) =>
@@ -85,6 +95,21 @@ const api: BugShotApi = {
       cb(session);
     ipcRenderer.on('overlay:session-ready', listener);
     return () => ipcRenderer.removeListener('overlay:session-ready', listener);
+  },
+  onOverlayReset: (cb: () => void) => {
+    const listener = () => cb();
+    ipcRenderer.on('overlay:reset', listener);
+    return () => ipcRenderer.removeListener('overlay:reset', listener);
+  },
+  onNativeShortcutRecorded: (
+    cb: (payload: { accelerator: string | null; cancelled?: boolean }) => void,
+  ) => {
+    const listener = (
+      _event: Electron.IpcRendererEvent,
+      payload: { accelerator: string | null; cancelled?: boolean },
+    ) => cb(payload);
+    ipcRenderer.on('bugshot:native-shortcut-recorded', listener);
+    return () => ipcRenderer.removeListener('bugshot:native-shortcut-recorded', listener);
   },
 };
 

@@ -1,6 +1,6 @@
 {
   "name": "bugshot",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "BugShot — Modern screen capture, vector annotation editor, and local workspace for Windows.",
   "author": "BugShot",
   "main": "dist-electron/main.cjs",
@@ -41,6 +41,10 @@
       {
         "from": "assets",
         "to": "assets"
+      },
+      {
+        "from": "dist-electron/bugshot-hotkey.exe",
+        "to": "bin/bugshot-hotkey.exe"
       }
     ],
     "win": {

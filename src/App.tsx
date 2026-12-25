@@ -19,6 +19,7 @@ export const App: React.FC = () => {
   const [captures, setCaptures] = useState<CaptureListItem[]>([]);
   const [selectedCaptureId, setSelectedCaptureId] = useState<string | null>(null);
   const [activeCapture, setActiveCapture] = useState<CaptureDetail | null>(null);
+  const [editorCloseRequestTick, setEditorCloseRequestTick] = useState(0);
   const [windowMode, setWindowMode] = useState<WindowLayoutMode>('compact');
   const [showWindowPicker, setShowWindowPicker] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
@@ -169,6 +170,34 @@ export const App: React.FC = () => {
     }
   };
 
+  const handleDeleteManyCaptures = async (ids: string[]) => {
+    if (ids.length === 0) return;
+    const count = await window.bugshot.deleteCaptures(ids);
+    if (count > 0) {
+      if (selectedCaptureId && ids.includes(selectedCaptureId)) {
+        setSelectedCaptureId(null);
+      }
+      await refreshCaptures();
+      showToast(
+        count === 1
+          ? '1 captura removida do Workspace'
+          : `${count} capturas removidas do Workspace`,
+      );
+    }
+  };
+
+  const handleExportManyCaptures = async (ids: string[]) => {
+    if (ids.length === 0) return;
+    const res = await window.bugshot.exportCapturesToFolder(ids);
+    if (res.exported > 0) {
+      showToast(
+        res.exported === 1
+          ? '1 captura exportada com sucesso'
+          : `${res.exported} capturas exportadas com sucesso`,
+      );
+    }
+  };
+
   const handleSelectWindow = async (source: WindowSourceInfo) => {
     setShowWindowPicker(false);
     await window.bugshot.captureWindow(source.id, source.name);
@@ -184,7 +213,7 @@ export const App: React.FC = () => {
         windowMode={windowMode}
         onGoHome={() => {
           if (activeCapture) {
-            void handleReturnToCompactWorkspace(activeCapture.id);
+            setEditorCloseRequestTick((n) => n + 1);
           } else {
             void refreshCaptures();
           }
@@ -196,7 +225,7 @@ export const App: React.FC = () => {
         }}
         onCloseButton={() => {
           if (activeCapture) {
-            void handleReturnToCompactWorkspace(activeCapture.id);
+            setEditorCloseRequestTick((n) => n + 1);
           } else {
             void window.bugshot.windowClose();
           }
@@ -228,6 +257,7 @@ export const App: React.FC = () => {
           <EditorView
             capture={activeCapture}
             settings={settings}
+            closeRequestTick={editorCloseRequestTick}
             onBack={() => void handleReturnToCompactWorkspace(activeCapture.id)}
             onSaved={(updated) => {
               setActiveCapture(updated);
@@ -253,6 +283,8 @@ export const App: React.FC = () => {
             onOpenCapture={(id) => void handleOpenCapture(id)}
             onCopyCapture={(id) => void handleCopyCapture(id)}
             onDeleteCapture={(id) => void handleDeleteCapture(id)}
+            onDeleteManyCaptures={(ids) => void handleDeleteManyCaptures(ids)}
+            onExportManyCaptures={(ids) => void handleExportManyCaptures(ids)}
             onCaptureRegion={() => void window.bugshot.startRegionCapture()}
             onCaptureFullscreen={() => void window.bugshot.captureFullscreen()}
             onOpenWindowPicker={() => setShowWindowPicker(true)}

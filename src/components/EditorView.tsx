@@ -56,6 +56,7 @@ interface EditorSnapshot {
 interface EditorViewProps {
   capture: CaptureDetail;
   settings: BugShotSettings;
+  closeRequestTick: number;
   onBack: () => void;
   onSaved: (updated: CaptureDetail) => void;
   onSavedAndClose: (updated: CaptureDetail) => void;
@@ -228,6 +229,7 @@ function computeResizedBox(
 export const EditorView: React.FC<EditorViewProps> = ({
   capture,
   settings,
+  closeRequestTick,
   onBack,
   onSaved,
   onSavedAndClose,
@@ -235,7 +237,9 @@ export const EditorView: React.FC<EditorViewProps> = ({
 }) => {
   const stageWrapRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const lastCloseTickRef = useRef<number>(closeRequestTick);
   const [sourceImage, setSourceImage] = useState<HTMLImageElement | null>(null);
+  const [showCloseConfirm, setShowCloseConfirm] = useState(false);
 
   const [title, setTitle] = useState(capture.title);
   const [annotations, setAnnotations] = useState<Annotation[]>(capture.annotations);
@@ -347,6 +351,7 @@ export const EditorView: React.FC<EditorViewProps> = ({
     setFuture([]);
     setSelectedId(null);
     setPendingCrop(null);
+    setShowCloseConfirm(false);
     setDirty(false);
 
     const img = new Image();
@@ -766,10 +771,11 @@ export const EditorView: React.FC<EditorViewProps> = ({
         return;
       }
 
-      // Clicked outside the selected element's adjustment area -> deselect & return to Cursor (V)
+      // Clicked outside the selected element's adjustment area:
+      // deselect it and allow dragging to create another element;
+      // if it turns out to be a click without drag ("clique em falso"),
+      // handleMouseUp will switch back to Cursor (V).
       setSelectedId(null);
-      setActiveTool('select');
-      return;
     }
 
     if (activeTool === 'stamp') {
@@ -1212,6 +1218,9 @@ export const EditorView: React.FC<EditorViewProps> = ({
     if (dragState.kind === 'crop') {
       if (dragState.rect.width >= 16 && dragState.rect.height >= 16) {
         setPendingCrop(dragState.rect);
+      } else {
+        setPendingCrop(null);
+        setActiveTool('select');
       }
       setDragState(null);
       return;
@@ -1237,6 +1246,11 @@ export const EditorView: React.FC<EditorViewProps> = ({
         if (d.type === 'loupe' || (d.type === 'spotlight' && d.scope === 'region')) {
           setActiveTool('select');
         }
+      } else {
+        // "Clique em falso" (click without dragging): deactivate tool and return to Cursor (V)
+        const hit = hitTestAnnotation(annotations, dragState.start, Math.max(10, 10 / zoom));
+        setSelectedId(hit?.id ?? null);
+        setActiveTool('select');
       }
       setDragState(null);
       return;
@@ -1405,8 +1419,27 @@ export const EditorView: React.FC<EditorViewProps> = ({
     [annotations, crop, commitHistory],
   );
 
+  // Handle TitleBar X / close requests: confirm before discarding unsaved edits
+  useEffect(() => {
+    if (closeRequestTick === lastCloseTickRef.current) return;
+    lastCloseTickRef.current = closeRequestTick;
+    if (dirty) {
+      setShowCloseConfirm(true);
+    } else {
+      onBack();
+    }
+  }, [closeRequestTick, dirty, onBack]);
+
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (showCloseConfirm) {
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          setShowCloseConfirm(false);
+        }
+        return;
+      }
+
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA') return;
 
@@ -1455,9 +1488,17 @@ export const EditorView: React.FC<EditorViewProps> = ({
       if (!ctrl && !e.altKey) {
         const match = TOOLS.find((t) => t.key.toLowerCase() === e.key.toLowerCase());
         if (match) {
-          setActiveTool(match.id);
+          setActiveTool((current) => {
+            if (match.id !== 'select' && current === match.id) {
+              return 'select';
+            }
+            return match.id;
+          });
           if (match.id !== 'select') {
             setSelectedId(null);
+          }
+          if (match.id !== 'crop') {
+            setPendingCrop(null);
           }
         }
       }
@@ -1466,6 +1507,7 @@ export const EditorView: React.FC<EditorViewProps> = ({
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
+    showCloseConfirm,
     undo,
     redo,
     handleCopy,
@@ -1524,7 +1566,9 @@ export const EditorView: React.FC<EditorViewProps> = ({
               type="button"
               className={`btn-icon ${activeTool === tool.id ? 'active' : ''}`}
               onClick={() => {
-                setActiveTool(tool.id);
+                setActiveTool((current) =>
+                  tool.id !== 'select' && current === tool.id ? 'select' : tool.id,
+                );
                 if (tool.id !== 'select') setSelectedId(null);
                 if (tool.id !== 'crop') setPendingCrop(null);
               }}
@@ -1741,6 +1785,71 @@ export const EditorView: React.FC<EditorViewProps> = ({
           onExportImage={() => void handleExport()}
         />
       </div>
+
+      {showCloseConfirm && (
+        <div
+          className="modal-backdrop"
+          onClick={() => setShowCloseConfirm(false)}
+        >
+          <div
+            className="modal-panel"
+            style={{ width: 420, maxWidth: '92vw' }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="modal-header">
+              <div>
+                <h2 style={{ fontSize: 15, fontWeight: 700 }}>Sair sem salvar?</h2>
+                <p style={{ fontSize: 12, color: 'var(--text-secondary)', marginTop: 2 }}>
+                  Você fez alterações nesta imagem que ainda não foram salvas.
+                </p>
+              </div>
+            </div>
+            <div style={{ padding: '14px 18px', fontSize: 12.5, color: 'var(--text-secondary)' }}>
+              Tem certeza que deseja fechar e descartar as edições, ou prefere continuar editando?
+            </div>
+            <div
+              style={{
+                display: 'flex',
+                justifyContent: 'flex-end',
+                gap: 8,
+                padding: '12px 18px 16px',
+                borderTop: '1px solid var(--border-subtle)',
+              }}
+            >
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={() => setShowCloseConfirm(false)}
+              >
+                Continuar editando
+              </button>
+              <button
+                type="button"
+                className="btn btn-danger"
+                onClick={() => {
+                  setShowCloseConfirm(false);
+                  onBack();
+                }}
+              >
+                Fechar sem salvar
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={() => {
+                  setShowCloseConfirm(false);
+                  void saveToWorkspace({
+                    copyToClipboard: settings.autoCopyOnSave,
+                    closeAfterSave: true,
+                  });
+                }}
+              >
+                Salvar e fechar
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

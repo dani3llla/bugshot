@@ -243,6 +243,7 @@ export const DEFAULT_EVIDENCE_FOOTER: EvidenceFooter = {
 export interface CaptureMetadata {
   id: string;
   title: string;
+  fileName?: string;
   mode: CaptureMode;
   createdAt: string;
   updatedAt: string;
@@ -280,7 +281,6 @@ export interface OverlayDisplaySnapshot {
   index: number;
   label: string;
   isPrimary: boolean;
-  imageDataUrl: string;
   displayWidth: number;
   displayHeight: number;
   scaleFactor: number;
@@ -289,16 +289,26 @@ export interface OverlayDisplaySnapshot {
 }
 
 export interface OverlaySessionData {
+  sessionId: number;
   ownDisplayId: number;
+  ownImageBytes: Uint8Array;
   displays: OverlayDisplaySnapshot[];
 }
 
-export interface ShortcutStatus {
-  region: { accelerator: string; active: boolean };
-  fullscreen: { accelerator: string; active: boolean };
-  window: { accelerator: string; active: boolean };
-  printScreen: { accelerator: string; active: boolean };
+export interface ShortcutEntryStatus {
+  accelerator: string;
+  active: boolean;
+  viaNativeHook?: boolean;
 }
+
+export interface ShortcutStatus {
+  region: ShortcutEntryStatus;
+  fullscreen: ShortcutEntryStatus;
+  window: ShortcutEntryStatus;
+  printScreen: ShortcutEntryStatus;
+}
+
+export type NativeHookStatus = 'inactive' | 'active' | 'unavailable';
 
 export interface ExportOptions {
   format: 'png' | 'jpeg';
@@ -317,6 +327,7 @@ export interface BugShotSettings {
     fullscreen: string;
     window: string;
     enablePrintScreen: boolean;
+    enableWindowsHook: boolean;
   };
   launchAtStartup: boolean;
   startMinimizedToTray: boolean;
@@ -342,6 +353,7 @@ export const DEFAULT_SETTINGS: BugShotSettings = {
     fullscreen: 'CommandOrControl+Shift+F',
     window: 'CommandOrControl+Shift+W',
     enablePrintScreen: true,
+    enableWindowsHook: false,
   },
   launchAtStartup: false,
   startMinimizedToTray: false,
@@ -384,6 +396,8 @@ export interface SettingsStateResponse {
   shortcuts: ShortcutStatus;
   effectiveCapturesFolder: string;
   isPackaged: boolean;
+  windowsHookStatus: NativeHookStatus;
+  windowsHookAvailable: boolean;
 }
 
 export interface BugShotApi {
@@ -409,6 +423,8 @@ export interface BugShotApi {
     renderedDataUrl: string;
   }) => Promise<CaptureDetail | null>;
   deleteCapture: (id: string) => Promise<boolean>;
+  deleteCaptures: (ids: string[]) => Promise<number>;
+  exportCapturesToFolder: (ids: string[]) => Promise<{ exported: number; folderPath?: string }>;
   openCapturesFolder: () => Promise<void>;
 
   // Clipboard & Export
@@ -420,6 +436,7 @@ export interface BugShotApi {
   updateSettings: (patch: Partial<BugShotSettings>) => Promise<SettingsStateResponse>;
   resetSettings: () => Promise<SettingsStateResponse>;
   pickCapturesFolder: () => Promise<string | null>;
+  setShortcutRecording: (active: boolean) => Promise<boolean>;
 
   // Updates
   getUpdateState: () => Promise<UpdateState>;
@@ -436,6 +453,9 @@ export interface BugShotApi {
 
   // Overlay IPC
   getOverlaySession: () => Promise<OverlaySessionData | null>;
+  getOverlayDisplayImage: (displayId: number) => Promise<Uint8Array | null>;
+  notifyOverlayRendererReady: () => void;
+  notifyOverlayPainted: (sessionId: number) => void;
   completeRegionSelection: (payload: { displayId: number; rect: Rect }) => Promise<void>;
   triggerFullscreenFromOverlay: (displayId: number) => Promise<void>;
   focusOverlayDisplay: (displayId: number) => Promise<void>;
@@ -449,6 +469,10 @@ export interface BugShotApi {
   onOpenSettings: (cb: () => void) => () => void;
   onUpdateState: (cb: (state: UpdateState) => void) => () => void;
   onOverlaySessionReady: (cb: (session: OverlaySessionData) => void) => () => void;
+  onOverlayReset: (cb: () => void) => () => void;
+  onNativeShortcutRecorded: (
+    cb: (payload: { accelerator: string | null; cancelled?: boolean }) => void,
+  ) => () => void;
 }
 
 declare global {

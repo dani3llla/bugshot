@@ -46,14 +46,24 @@ function computePlacement(
   };
 }
 
+async function decodeJpegBytes(bytes: Uint8Array): Promise<ImageBitmap> {
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  const blob = new Blob([copy], { type: 'image/jpeg' });
+  return await createImageBitmap(blob);
+}
+
 export const CaptureOverlay: React.FC = () => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const imgRef = useRef<HTMLImageElement | null>(null);
-  const offscreenRef = useRef<HTMLCanvasElement | null>(null);
+  const bitmapsRef = useRef<Map<number, ImageBitmap>>(new Map());
+  const pixelProbeCtxRef = useRef<CanvasRenderingContext2D | null>(null);
+  const activeSessionIdRef = useRef<number>(0);
+  const paintedSessionIdRef = useRef<number>(0);
 
   const [session, setSession] = useState<OverlaySessionData | null>(null);
   const [viewedDisplayId, setViewedDisplayId] = useState<number | null>(null);
   const [imageReadyTick, setImageReadyTick] = useState(0);
+  const [viewportTick, setViewportTick] = useState(0);
   const [pointerInside, setPointerInside] = useState(false);
   const [cursor, setCursor] = useState<Point>({ x: -100, y: -100 });
   const [dragStart, setDragStart] = useState<Point | null>(null);
@@ -69,44 +79,115 @@ export const CaptureOverlay: React.FC = () => {
     session && activeDisplay && activeDisplay.displayId === session.ownDisplayId,
   );
 
-  // Receive multi-monitor session data
-  useEffect(() => {
-    let mounted = true;
-    const applySession = (data: OverlaySessionData | null) => {
-      if (!mounted || !data || data.displays.length === 0) return;
-      setSession(data);
-      setViewedDisplayId((prev) => prev ?? data.ownDisplayId);
-    };
-
-    void window.bugshot.getOverlaySession().then(applySession);
-    const unsubscribe = window.bugshot.onOverlaySessionReady(applySession);
-    return () => {
-      mounted = false;
-      unsubscribe();
-    };
+  const clearAllBitmaps = useCallback(() => {
+    for (const bmp of bitmapsRef.current.values()) {
+      bmp.close();
+    }
+    bitmapsRef.current.clear();
   }, []);
 
-  // Load frozen screenshot image whenever activeDisplay changes
+  // Receive multi-monitor session data and handle pooled window reset
   useEffect(() => {
-    if (!activeDisplay) return;
-    let cancelled = false;
-    const img = new Image();
-    img.onload = () => {
-      if (cancelled) return;
-      imgRef.current = img;
-      const off = document.createElement('canvas');
-      off.width = img.width;
-      off.height = img.height;
-      const octx = off.getContext('2d', { willReadFrequently: true });
-      octx?.drawImage(img, 0, 0);
-      offscreenRef.current = off;
-      setImageReadyTick((n) => n + 1);
+    let mounted = true;
+
+    const resetOverlay = () => {
+      if (!mounted) return;
+      activeSessionIdRef.current = 0;
+      paintedSessionIdRef.current = 0;
+      clearAllBitmaps();
+      const canvas = canvasRef.current;
+      if (canvas) {
+        const ctx = canvas.getContext('2d');
+        ctx?.clearRect(0, 0, canvas.width, canvas.height);
+      }
+      setSession(null);
+      setViewedDisplayId(null);
+      setDragStart(null);
+      setSelection(null);
+      setPointerInside(false);
+      setCursor({ x: -100, y: -100 });
     };
-    img.src = activeDisplay.imageDataUrl;
+
+    const applySession = async (data: OverlaySessionData | null) => {
+      if (!mounted || !data || data.displays.length === 0) return;
+      if (data.sessionId === activeSessionIdRef.current) return;
+
+      activeSessionIdRef.current = data.sessionId;
+      paintedSessionIdRef.current = 0;
+      clearAllBitmaps();
+      setDragStart(null);
+      setSelection(null);
+      setPointerInside(false);
+      setCursor({ x: -100, y: -100 });
+      setViewedDisplayId(data.ownDisplayId);
+
+      try {
+        const bitmap = await decodeJpegBytes(data.ownImageBytes);
+        if (!mounted || activeSessionIdRef.current !== data.sessionId) {
+          bitmap.close();
+          return;
+        }
+        bitmapsRef.current.set(data.ownDisplayId, bitmap);
+        setSession(data);
+        setImageReadyTick((n) => n + 1);
+      } catch (err) {
+        console.error('Failed to decode overlay preview:', err);
+      }
+    };
+
+    const unsubscribeSession = window.bugshot.onOverlaySessionReady((data) => {
+      void applySession(data);
+    });
+    const unsubscribeReset = window.bugshot.onOverlayReset(resetOverlay);
+
+    // Notify main process that this pooled overlay window is warm and listening
+    window.bugshot.notifyOverlayRendererReady();
+
+    // Pull active session in case one started while mounting
+    void window.bugshot.getOverlaySession().then((data) => {
+      if (data) void applySession(data);
+    });
+
+    const onResize = () => setViewportTick((n) => n + 1);
+    window.addEventListener('resize', onResize);
+
+    return () => {
+      mounted = false;
+      unsubscribeSession();
+      unsubscribeReset();
+      window.removeEventListener('resize', onResize);
+      clearAllBitmaps();
+    };
+  }, [clearAllBitmaps]);
+
+  // Lazy-load another monitor's preview only when switched via HUD (Tela 1 / Tela 2 / Tab)
+  useEffect(() => {
+    if (!session || !activeDisplay) return;
+    if (bitmapsRef.current.has(activeDisplay.displayId)) return;
+
+    let cancelled = false;
+    const targetSessionId = session.sessionId;
+    const targetDisplayId = activeDisplay.displayId;
+
+    void window.bugshot.getOverlayDisplayImage(targetDisplayId).then(async (bytes) => {
+      if (cancelled || !bytes || activeSessionIdRef.current !== targetSessionId) return;
+      try {
+        const bitmap = await decodeJpegBytes(bytes);
+        if (cancelled || activeSessionIdRef.current !== targetSessionId) {
+          bitmap.close();
+          return;
+        }
+        bitmapsRef.current.set(targetDisplayId, bitmap);
+        setImageReadyTick((n) => n + 1);
+      } catch (err) {
+        console.error('Failed to decode switched display preview:', err);
+      }
+    });
+
     return () => {
       cancelled = true;
     };
-  }, [activeDisplay]);
+  }, [session, activeDisplay]);
 
   const switchDisplay = useCallback((displayId: number) => {
     setViewedDisplayId(displayId);
@@ -189,9 +270,10 @@ export const CaptureOverlay: React.FC = () => {
   // Draw frozen screen, scrim, crosshair, selection, and pixel loupe
   useEffect(() => {
     const canvas = canvasRef.current;
-    const img = imgRef.current;
-    const offscreen = offscreenRef.current;
-    if (!canvas || !img || !activeDisplay) return;
+    const bitmap = activeDisplay
+      ? bitmapsRef.current.get(activeDisplay.displayId) ?? null
+      : null;
+    if (!canvas || !bitmap || !activeDisplay) return;
 
     const dpr = window.devicePixelRatio || 1;
     const vw = window.innerWidth;
@@ -218,7 +300,7 @@ export const CaptureOverlay: React.FC = () => {
     // 1. Backdrop + frozen desktop image
     ctx.fillStyle = '#07090f';
     ctx.fillRect(0, 0, vw, vh);
-    ctx.drawImage(img, p.x, p.y, p.width, p.height);
+    ctx.drawImage(bitmap, p.x, p.y, p.width, p.height);
 
     // 2. Dimmed overlay scrim
     ctx.fillStyle = 'rgba(7, 10, 18, 0.52)';
@@ -245,7 +327,7 @@ export const CaptureOverlay: React.FC = () => {
       ctx.beginPath();
       ctx.rect(x, y, width, height);
       ctx.clip();
-      ctx.drawImage(img, p.x, p.y, p.width, p.height);
+      ctx.drawImage(bitmap, p.x, p.y, p.width, p.height);
       ctx.restore();
 
       ctx.strokeStyle = '#818cf8';
@@ -291,7 +373,13 @@ export const CaptureOverlay: React.FC = () => {
     }
 
     // 5. Pixel Magnifier Loupe following cursor (only when pointer is inside this overlay)
-    if (pointerInside && offscreen && cursor.x >= p.x && cursor.y >= p.y && cursor.x <= p.x + p.width && cursor.y <= p.y + p.height) {
+    if (
+      pointerInside &&
+      cursor.x >= p.x &&
+      cursor.y >= p.y &&
+      cursor.x <= p.x + p.width &&
+      cursor.y <= p.y + p.height
+    ) {
       const loupeSize = 128;
       const zoom = 8;
       const sampleCount = loupeSize / zoom;
@@ -328,7 +416,7 @@ export const CaptureOverlay: React.FC = () => {
       ctx.fillRect(lx, ly, loupeSize, loupeSize);
       ctx.imageSmoothingEnabled = false;
       ctx.drawImage(
-        offscreen,
+        bitmap,
         srcX - sampleCount / 2,
         srcY - sampleCount / 2,
         sampleCount,
@@ -358,10 +446,19 @@ export const CaptureOverlay: React.FC = () => {
       ctx.restore();
 
       let hex = '#000000';
-      const octx = offscreen.getContext('2d', { willReadFrequently: true });
-      if (octx && srcX >= 0 && srcY >= 0 && srcX < offscreen.width && srcY < offscreen.height) {
-        const px = octx.getImageData(srcX, srcY, 1, 1).data;
-        hex = rgbToHex(px[0], px[1], px[2]);
+      if (srcX >= 0 && srcY >= 0 && srcX < bitmap.width && srcY < bitmap.height) {
+        if (!pixelProbeCtxRef.current) {
+          const probe = document.createElement('canvas');
+          probe.width = 1;
+          probe.height = 1;
+          pixelProbeCtxRef.current = probe.getContext('2d', { willReadFrequently: true });
+        }
+        const pctx = pixelProbeCtxRef.current;
+        if (pctx) {
+          pctx.drawImage(bitmap, srcX, srcY, 1, 1, 0, 0, 1, 1);
+          const px = pctx.getImageData(0, 0, 1, 1).data;
+          hex = rgbToHex(px[0], px[1], px[2]);
+        }
       }
 
       ctx.fillStyle = hex;
@@ -382,7 +479,27 @@ export const CaptureOverlay: React.FC = () => {
     }
 
     ctx.restore();
-  }, [activeDisplay, isOwnDisplay, imageReadyTick, pointerInside, cursor, selection]);
+
+    // Signal main process right after first painted frame of this session (zero black flash)
+    if (session && paintedSessionIdRef.current !== session.sessionId) {
+      const targetSessionId = session.sessionId;
+      paintedSessionIdRef.current = targetSessionId;
+      requestAnimationFrame(() => {
+        if (activeSessionIdRef.current === targetSessionId) {
+          window.bugshot.notifyOverlayPainted(targetSessionId);
+        }
+      });
+    }
+  }, [
+    session,
+    activeDisplay,
+    isOwnDisplay,
+    imageReadyTick,
+    viewportTick,
+    pointerInside,
+    cursor,
+    selection,
+  ]);
 
   const handleMouseDown = (e: React.MouseEvent) => {
     if (e.button === 2) {

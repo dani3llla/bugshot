@@ -16,7 +16,10 @@ const ENVIRONMENTS: QaEnvironment[] = ['', 'DEV', 'HML', 'QA', 'STG', 'PRD'];
 
 function formatAccelerator(acc: string): string {
   if (!acc.trim()) return 'Desativado';
-  return acc.replace(/CommandOrControl/g, 'Ctrl').replace(/Control/g, 'Ctrl');
+  return acc
+    .replace(/CommandOrControl/g, 'Ctrl')
+    .replace(/Control/g, 'Ctrl')
+    .replace(/Super/g, 'Win');
 }
 
 function keyEventToElectronAccelerator(e: KeyboardEvent): string | null {
@@ -43,7 +46,8 @@ function keyEventToElectronAccelerator(e: KeyboardEvent): string | null {
   if (!mainKey) return null;
 
   const parts: string[] = [];
-  if (e.ctrlKey || e.metaKey) parts.push('CommandOrControl');
+  if (e.metaKey) parts.push('Super');
+  if (e.ctrlKey) parts.push('CommandOrControl');
   if (e.altKey) parts.push('Alt');
   if (e.shiftKey) parts.push('Shift');
 
@@ -78,7 +82,41 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 }) => {
   const [tab, setTab] = useState<SettingsTab>('shortcuts');
   const [recordingField, setRecordingField] = useState<ShortcutField | null>(null);
-  const { settings, shortcuts, effectiveCapturesFolder, isPackaged } = state;
+  const {
+    settings,
+    shortcuts,
+    effectiveCapturesFolder,
+    isPackaged,
+    windowsHookStatus,
+    windowsHookAvailable,
+  } = state;
+
+  useEffect(() => {
+    void window.bugshot.setShortcutRecording(Boolean(recordingField));
+    return () => {
+      void window.bugshot.setShortcutRecording(false);
+    };
+  }, [recordingField]);
+
+  useEffect(() => {
+    if (!recordingField) return;
+    const unsubscribe = window.bugshot.onNativeShortcutRecorded(
+      ({ accelerator, cancelled }) => {
+        if (cancelled) {
+          setRecordingField(null);
+          return;
+        }
+        if (accelerator) {
+          const nextShortcuts = { ...settings.shortcuts, [recordingField]: accelerator };
+          setRecordingField(null);
+          void onUpdate({ shortcuts: nextShortcuts }).then(() =>
+            onToast(`Atalho atualizado: ${formatAccelerator(accelerator)}`),
+          );
+        }
+      },
+    );
+    return unsubscribe;
+  }, [recordingField, settings.shortcuts, onUpdate, onToast]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -89,13 +127,23 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           setRecordingField(null);
           return;
         }
+        // When native Windows hook is enabled & available, let it capture reserved combos too
+        if (settings.shortcuts.enableWindowsHook && windowsHookAvailable) {
+          return;
+        }
         const acc = keyEventToElectronAccelerator(e);
         if (acc) {
           const nextShortcuts = { ...settings.shortcuts, [recordingField]: acc };
           setRecordingField(null);
-          void onUpdate({ shortcuts: nextShortcuts }).then(() =>
-            onToast(`Atalho atualizado: ${formatAccelerator(acc)}`),
-          );
+          void onUpdate({ shortcuts: nextShortcuts }).then(() => {
+            if (acc.startsWith('Super+')) {
+              onToast(
+                `Atalho ${formatAccelerator(acc)} salvo. Ative "Atalhos reservados do Windows" para usar a tecla Win.`,
+              );
+            } else {
+              onToast(`Atalho atualizado: ${formatAccelerator(acc)}`);
+            }
+          });
         }
         return;
       }
@@ -107,7 +155,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
     window.addEventListener('keydown', onKeyDown, true);
     return () => window.removeEventListener('keydown', onKeyDown, true);
-  }, [recordingField, settings.shortcuts, onUpdate, onClose, onToast]);
+  }, [
+    recordingField,
+    settings.shortcuts,
+    windowsHookAvailable,
+    onUpdate,
+    onClose,
+    onToast,
+  ]);
 
   const handlePickFolder = async () => {
     const folder = await window.bugshot.pickCapturesFolder();
@@ -122,24 +177,28 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     title: string;
     desc: string;
     active: boolean;
+    viaNativeHook?: boolean;
   }[] = [
     {
       field: 'region',
       title: 'Capturar Região',
       desc: 'Abre o overlay congelado com lupa e alternância de telas',
       active: shortcuts.region.active,
+      viaNativeHook: shortcuts.region.viaNativeHook,
     },
     {
       field: 'fullscreen',
       title: 'Capturar Tela Inteira',
       desc: 'Captura imediatamente o monitor onde o cursor está',
       active: shortcuts.fullscreen.active,
+      viaNativeHook: shortcuts.fullscreen.viaNativeHook,
     },
     {
       field: 'window',
       title: 'Capturar Janela',
       desc: 'Abre o seletor visual de janelas abertas',
       active: shortcuts.window.active,
+      viaNativeHook: shortcuts.window.viaNativeHook,
     },
   ];
 
@@ -203,7 +262,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                                 : 'conflict'
                           }`}
                         >
-                          {!currentAcc ? 'Desativado' : row.active ? 'Ativo' : 'Em conflito'}
+                          {!currentAcc
+                            ? 'Desativado'
+                            : row.active
+                              ? row.viaNativeHook
+                                ? 'Ativo (Nativo)'
+                                : 'Ativo'
+                              : 'Em conflito'}
                         </span>
                       </div>
                       <span className="settings-row-desc">{row.desc}</span>
@@ -248,7 +313,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       <span
                         className={`status-chip ${shortcuts.printScreen.active ? 'ok' : 'conflict'}`}
                       >
-                        {shortcuts.printScreen.active ? 'Ativo' : 'Ocupada pelo Windows'}
+                        {shortcuts.printScreen.active
+                          ? shortcuts.printScreen.viaNativeHook
+                            ? 'Ativo (Nativo)'
+                            : 'Ativo'
+                          : 'Ocupada pelo Windows'}
                       </span>
                     )}
                   </div>
@@ -270,6 +339,93 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 >
                   <span className="toggle-knob" />
                 </button>
+              </div>
+
+              <div className="settings-row-card vertical">
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 12,
+                    width: '100%',
+                  }}
+                >
+                  <div className="settings-row-info">
+                    <div className="settings-row-title">
+                      <span>Atalhos reservados do Windows (Win+Shift+S / PrintScreen)</span>
+                      <span
+                        className={`status-chip ${
+                          !settings.shortcuts.enableWindowsHook
+                            ? 'neutral'
+                            : windowsHookStatus === 'unavailable'
+                              ? 'conflict'
+                              : 'ok'
+                        }`}
+                      >
+                        {!settings.shortcuts.enableWindowsHook
+                          ? 'Desativado'
+                          : windowsHookStatus === 'unavailable'
+                            ? 'Indisponível'
+                            : 'Ativo (Nativo)'}
+                      </span>
+                    </div>
+                    <span className="settings-row-desc">
+                      Intercepta nativamente <strong>Win + Shift + S</strong> e <strong>PrintScreen</strong> sem abrir a Ferramenta de Captura do Windows e sem precisar de PowerToys. Opcional (desativado por padrão para máxima compatibilidade em PCs corporativos).
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    className={`toggle-btn ${settings.shortcuts.enableWindowsHook ? 'on' : ''}`}
+                    disabled={!windowsHookAvailable}
+                    onClick={() =>
+                      void onUpdate({
+                        shortcuts: {
+                          ...settings.shortcuts,
+                          enableWindowsHook: !settings.shortcuts.enableWindowsHook,
+                        },
+                      }).then(() =>
+                        onToast(
+                          !settings.shortcuts.enableWindowsHook
+                            ? 'Interceptador nativo do Windows ativado'
+                            : 'Interceptador nativo do Windows desativado',
+                        ),
+                      )
+                    }
+                  >
+                    <span className="toggle-knob" />
+                  </button>
+                </div>
+
+                {windowsHookAvailable && (
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 4 }}>
+                    {settings.shortcuts.enableWindowsHook &&
+                    settings.shortcuts.region.toLowerCase() === 'super+shift+s' ? (
+                      <span className="status-chip ok" style={{ padding: '4px 10px', fontSize: 11.5 }}>
+                        ✓ Win + Shift + S ativo para Capturar Região
+                      </span>
+                    ) : (
+                      <button
+                        type="button"
+                        className="btn btn-secondary"
+                        style={{ height: 28, fontSize: 11.5 }}
+                        onClick={() =>
+                          void onUpdate({
+                            shortcuts: {
+                              ...settings.shortcuts,
+                              enableWindowsHook: true,
+                              region: 'Super+Shift+S',
+                            },
+                          }).then(() =>
+                            onToast('Win + Shift + S configurado nativamente para Capturar Região!'),
+                          )
+                        }
+                      >
+                        Usar Win + Shift + S para Região (1 clique)
+                      </button>
+                    )}
+                  </div>
+                )}
               </div>
 
               <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
@@ -652,6 +808,93 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     </button>
                   </div>
                 </div>
+              </div>
+
+              <div className="settings-row-card vertical">
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 12,
+                    width: '100%',
+                  }}
+                >
+                  <div className="settings-row-info">
+                    <div className="settings-row-title">
+                      <span>Atalhos reservados do Windows (Win+Shift+S / PrintScreen)</span>
+                      <span
+                        className={`status-chip ${
+                          !settings.shortcuts.enableWindowsHook
+                            ? 'neutral'
+                            : windowsHookStatus === 'unavailable'
+                              ? 'conflict'
+                              : 'ok'
+                        }`}
+                      >
+                        {!settings.shortcuts.enableWindowsHook
+                          ? 'Desativado'
+                          : windowsHookStatus === 'unavailable'
+                            ? 'Indisponível'
+                            : 'Ativo (Nativo)'}
+                      </span>
+                    </div>
+                    <span className="settings-row-desc">
+                      Intercepta nativamente <strong>Win + Shift + S</strong> e <strong>PrintScreen</strong> sem abrir a Ferramenta de Captura do Windows e sem precisar de PowerToys. Opcional (desativado por padrão para máxima compatibilidade em PCs corporativos).
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    className={`toggle-btn ${settings.shortcuts.enableWindowsHook ? 'on' : ''}`}
+                    disabled={!windowsHookAvailable}
+                    onClick={() =>
+                      void onUpdate({
+                        shortcuts: {
+                          ...settings.shortcuts,
+                          enableWindowsHook: !settings.shortcuts.enableWindowsHook,
+                        },
+                      }).then(() =>
+                        onToast(
+                          !settings.shortcuts.enableWindowsHook
+                            ? 'Interceptador nativo do Windows ativado'
+                            : 'Interceptador nativo do Windows desativado',
+                        ),
+                      )
+                    }
+                  >
+                    <span className="toggle-knob" />
+                  </button>
+                </div>
+
+                {windowsHookAvailable && (
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 4 }}>
+                    {settings.shortcuts.enableWindowsHook &&
+                    settings.shortcuts.region.toLowerCase() === 'super+shift+s' ? (
+                      <span className="status-chip ok" style={{ padding: '4px 10px', fontSize: 11.5 }}>
+                        ✓ Win + Shift + S ativo para Capturar Região
+                      </span>
+                    ) : (
+                      <button
+                        type="button"
+                        className="btn btn-secondary"
+                        style={{ height: 28, fontSize: 11.5 }}
+                        onClick={() =>
+                          void onUpdate({
+                            shortcuts: {
+                              ...settings.shortcuts,
+                              enableWindowsHook: true,
+                              region: 'Super+Shift+S',
+                            },
+                          }).then(() =>
+                            onToast('Win + Shift + S configurado nativamente para Capturar Região!'),
+                          )
+                        }
+                      >
+                        Usar Win + Shift + S para Região (1 clique)
+                      </button>
+                    )}
+                  </div>
+                )}
               </div>
 
               <div style={{ display: 'flex', justifyContent: 'flex-end' }}>

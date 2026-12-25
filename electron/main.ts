@@ -11,7 +11,8 @@ import {
   shell,
   Tray,
 } from 'electron';
-import { writeFile } from 'node:fs/promises';
+import { copyFile, writeFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
 import { basename, extname, join } from 'node:path';
 import type {
   BugShotSettings,
@@ -32,6 +33,7 @@ import {
   listCapturableWindows,
   type CapturedDisplay,
 } from './capture';
+import { WindowsNativeHotkeyManager } from './nativeHotkey';
 import { loadSettingsSync, resetAllSettings, saveSettings } from './settings';
 import {
   createCaptureRecord,
@@ -55,21 +57,59 @@ const DEV_SERVER_URL = process.env.VITE_DEV_SERVER_URL;
 const PRELOAD_PATH = join(__dirname, 'preload.cjs');
 const DIST_DIR = join(__dirname, '..', 'dist');
 
+interface OverlayPoolEntry {
+  displayId: number;
+  win: BrowserWindow;
+  webContentsId: number;
+  ready: boolean;
+  readyPromise: Promise<void>;
+  resolveReady: () => void;
+}
+
 let mainWindow: BrowserWindow | null = null;
-const overlayWindows = new Map<number, BrowserWindow>();
+const overlayPool = new Map<number, OverlayPoolEntry>();
 const overlayDisplayByWebContents = new Map<number, number>();
 let tray: Tray | null = null;
 let isQuitting = false;
+let isRebuildingOverlayPool = false;
+let isRegionCaptureActive = false;
+let isPreparingRegionCapture = false;
+let activeSessionId = 0;
 let activeCapturedDisplays = new Map<number, CapturedDisplay>();
 let activeOverlaySnapshots: OverlayDisplaySnapshot[] = [];
+const activeOverlayPreviewCache = new Map<number, Uint8Array>();
+const pendingOverlayShowCallbacks = new Map<number, () => void>();
+let displaySyncTimer: NodeJS.Timeout | null = null;
 let wasMainWindowVisibleBeforeCapture = false;
 
 const shortcutStatus: ShortcutStatus = {
-  region: { accelerator: 'Ctrl+Shift+S', active: false },
-  fullscreen: { accelerator: 'Ctrl+Shift+F', active: false },
-  window: { accelerator: 'Ctrl+Shift+W', active: false },
-  printScreen: { accelerator: 'PrintScreen', active: false },
+  region: { accelerator: 'Ctrl+Shift+S', active: false, viaNativeHook: false },
+  fullscreen: { accelerator: 'Ctrl+Shift+F', active: false, viaNativeHook: false },
+  window: { accelerator: 'Ctrl+Shift+W', active: false, viaNativeHook: false },
+  printScreen: { accelerator: 'PrintScreen', active: false, viaNativeHook: false },
 };
+
+const nativeHotkeyManager = new WindowsNativeHotkeyManager({
+  onTrigger: (id) => {
+    if (id === 'region' || id === 'printScreen') {
+      void beginRegionCapture();
+    } else if (id === 'fullscreen') {
+      void runFullscreenCapture();
+    } else if (id === 'window') {
+      showAndFocusMainWindow();
+      mainWindow?.webContents.send('bugshot:open-window-picker');
+    }
+  },
+  onRecorded: (accelerator) => {
+    mainWindow?.webContents.send('bugshot:native-shortcut-recorded', { accelerator });
+  },
+  onRecordCancel: () => {
+    mainWindow?.webContents.send('bugshot:native-shortcut-recorded', {
+      accelerator: null,
+      cancelled: true,
+    });
+  },
+});
 
 const delay = (ms: number) => new Promise((res) => setTimeout(res, ms));
 
@@ -77,6 +117,7 @@ function formatAcceleratorLabel(acc: string): string {
   return acc
     .replace(/CommandOrControl/g, 'Ctrl')
     .replace(/Control/g, 'Ctrl')
+    .replace(/Super/g, 'Win')
     .trim();
 }
 
@@ -181,6 +222,9 @@ function createMainWindow(startHidden = false): BrowserWindow {
     if (!isQuitting && settings.closeToTray) {
       event.preventDefault();
       win.hide();
+    } else {
+      isQuitting = true;
+      destroyAllOverlayWindows();
     }
   });
 
@@ -194,16 +238,186 @@ function createMainWindow(startHidden = false): BrowserWindow {
   return win;
 }
 
-function closeAllOverlayWindows() {
-  for (const win of overlayWindows.values()) {
-    if (!win.isDestroyed()) {
-      win.close();
+function createPooledOverlayWindow(display: Electron.Display): OverlayPoolEntry {
+  const overlay = new BrowserWindow({
+    x: display.bounds.x,
+    y: display.bounds.y,
+    width: display.bounds.width,
+    height: display.bounds.height,
+    title: 'BugShot — Captura',
+    frame: false,
+    transparent: false,
+    backgroundColor: '#000000',
+    resizable: false,
+    movable: false,
+    minimizable: false,
+    maximizable: false,
+    fullscreenable: false,
+    skipTaskbar: true,
+    alwaysOnTop: true,
+    enableLargerThanScreen: true,
+    show: false,
+    webPreferences: {
+      preload: PRELOAD_PATH,
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+    },
+  });
+
+  overlay.setAlwaysOnTop(true, 'screen-saver');
+  overlay.setBounds(display.bounds);
+
+  const wcId = overlay.webContents.id;
+  let resolveReady!: () => void;
+  const readyPromise = new Promise<void>((resolve) => {
+    resolveReady = resolve;
+  });
+
+  const entry: OverlayPoolEntry = {
+    displayId: display.id,
+    win: overlay,
+    webContentsId: wcId,
+    ready: false,
+    readyPromise,
+    resolveReady: () => {
+      if (!entry.ready) {
+        entry.ready = true;
+        resolveReady();
+      }
+    },
+  };
+
+  overlay.on('close', (event) => {
+    if (!isQuitting && !isRebuildingOverlayPool) {
+      event.preventDefault();
+      hideAllOverlayWindows();
+    }
+  });
+
+  overlay.on('closed', () => {
+    if (overlayPool.get(display.id) === entry) {
+      overlayPool.delete(display.id);
+    }
+    overlayDisplayByWebContents.delete(wcId);
+    entry.resolveReady();
+  });
+
+  // Fallback in case renderer-ready fires before or doesn't fire during load failure
+  overlay.webContents.once('did-finish-load', () => {
+    setTimeout(() => entry.resolveReady(), 250);
+  });
+
+  overlayPool.set(display.id, entry);
+  overlayDisplayByWebContents.set(wcId, display.id);
+
+  if (DEV_SERVER_URL) {
+    void overlay.loadURL(`${DEV_SERVER_URL}/overlay.html`);
+  } else {
+    void overlay.loadFile(join(DIST_DIR, 'overlay.html'));
+  }
+
+  return entry;
+}
+
+function ensureOverlayPool(targetDisplays?: Electron.Display[]): OverlayPoolEntry[] {
+  const displays = targetDisplays ?? screen.getAllDisplays();
+  const activeIds = new Set(displays.map((d) => d.id));
+
+  // Remove stale pooled windows for disconnected monitors
+  isRebuildingOverlayPool = true;
+  try {
+    for (const [displayId, entry] of overlayPool.entries()) {
+      if (!activeIds.has(displayId) || entry.win.isDestroyed()) {
+        if (!entry.win.isDestroyed()) {
+          entry.win.destroy();
+        }
+        overlayPool.delete(displayId);
+        overlayDisplayByWebContents.delete(entry.webContentsId);
+      }
+    }
+  } finally {
+    isRebuildingOverlayPool = false;
+  }
+
+  const entries: OverlayPoolEntry[] = [];
+  for (const display of displays) {
+    let entry = overlayPool.get(display.id);
+    if (!entry || entry.win.isDestroyed()) {
+      entry = createPooledOverlayWindow(display);
+    } else {
+      entry.win.setBounds(display.bounds);
+    }
+    entries.push(entry);
+  }
+  return entries;
+}
+
+function scheduleOverlayPoolSync() {
+  if (isQuitting) return;
+  if (displaySyncTimer) clearTimeout(displaySyncTimer);
+  displaySyncTimer = setTimeout(() => {
+    displaySyncTimer = null;
+    if (isQuitting) return;
+    if (isRegionCaptureActive) {
+      hideAllOverlayWindows();
+      if (wasMainWindowVisibleBeforeCapture) {
+        showAndFocusMainWindow();
+      }
+    }
+    ensureOverlayPool();
+  }, 250);
+}
+
+function hideAllOverlayWindows() {
+  isRegionCaptureActive = false;
+  pendingOverlayShowCallbacks.clear();
+
+  for (const entry of overlayPool.values()) {
+    if (!entry.win.isDestroyed()) {
+      if (entry.win.isVisible()) {
+        entry.win.hide();
+      }
+      if (entry.ready) {
+        entry.win.webContents.send('overlay:reset');
+      }
     }
   }
-  overlayWindows.clear();
-  overlayDisplayByWebContents.clear();
+
   activeCapturedDisplays.clear();
+  activeOverlayPreviewCache.clear();
   activeOverlaySnapshots = [];
+}
+
+function destroyAllOverlayWindows() {
+  isRebuildingOverlayPool = true;
+  isRegionCaptureActive = false;
+  pendingOverlayShowCallbacks.clear();
+  try {
+    for (const entry of overlayPool.values()) {
+      if (!entry.win.isDestroyed()) {
+        entry.win.destroy();
+      }
+    }
+    overlayPool.clear();
+    overlayDisplayByWebContents.clear();
+  } finally {
+    isRebuildingOverlayPool = false;
+  }
+  activeCapturedDisplays.clear();
+  activeOverlayPreviewCache.clear();
+  activeOverlaySnapshots = [];
+}
+
+function getPreviewJpegBytes(displayId: number): Uint8Array | null {
+  const cached = activeOverlayPreviewCache.get(displayId);
+  if (cached) return cached;
+  const captured = activeCapturedDisplays.get(displayId);
+  if (!captured) return null;
+  const buf = captured.image.toJPEG(94);
+  const bytes = new Uint8Array(buf);
+  activeOverlayPreviewCache.set(displayId, bytes);
+  return bytes;
 }
 
 async function finalizeCapturedImage(
@@ -239,19 +453,27 @@ async function finalizeCapturedImage(
 }
 
 async function beginRegionCapture() {
-  if (overlayWindows.size > 0) {
-    const first = overlayWindows.values().next().value;
-    first?.focus();
+  if (isPreparingRegionCapture) return;
+  if (isRegionCaptureActive) {
+    const cursor = screen.getCursorScreenPoint();
+    const activeDisplay = screen.getDisplayNearestPoint(cursor);
+    const entry =
+      overlayPool.get(activeDisplay.id) ?? overlayPool.values().next().value;
+    if (entry && !entry.win.isDestroyed()) {
+      entry.win.show();
+      entry.win.focus();
+    }
     return;
   }
 
+  isPreparingRegionCapture = true;
   const settings = loadSettingsSync();
   wasMainWindowVisibleBeforeCapture = Boolean(
     mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible(),
   );
   if (wasMainWindowVisibleBeforeCapture && mainWindow) {
     mainWindow.hide();
-    await delay(140);
+    await delay(60);
   }
 
   if (settings.captureDelaySeconds > 0) {
@@ -263,13 +485,17 @@ async function beginRegionCapture() {
     const activeDisplay = screen.getDisplayNearestPoint(cursor);
     const capturedList = await captureAllDisplays();
 
+    const poolEntries = ensureOverlayPool(capturedList.map((c) => c.display));
+    await Promise.all(poolEntries.map((entry) => entry.readyPromise));
+
+    const sessionId = ++activeSessionId;
     activeCapturedDisplays = new Map(capturedList.map((c) => [c.display.id, c]));
+    activeOverlayPreviewCache.clear();
     activeOverlaySnapshots = capturedList.map((c) => ({
       displayId: c.display.id,
       index: c.index,
       label: c.label,
       isPrimary: c.isPrimary,
-      imageDataUrl: c.image.toDataURL(),
       displayWidth: c.display.bounds.width,
       displayHeight: c.display.bounds.height,
       scaleFactor: c.display.scaleFactor,
@@ -277,70 +503,64 @@ async function beginRegionCapture() {
       imageHeight: c.imageHeight,
     }));
 
-    for (const captured of capturedList) {
+    isRegionCaptureActive = true;
+    pendingOverlayShowCallbacks.clear();
+
+    // Prioritize the monitor where the cursor currently is so it appears first
+    const orderedCaptures = [...capturedList].sort((a, b) => {
+      if (a.display.id === activeDisplay.id) return -1;
+      if (b.display.id === activeDisplay.id) return 1;
+      return a.index - b.index;
+    });
+
+    for (const captured of orderedCaptures) {
       const { display } = captured;
-      const overlay = new BrowserWindow({
-        x: display.bounds.x,
-        y: display.bounds.y,
-        width: display.bounds.width,
-        height: display.bounds.height,
-        frame: false,
-        transparent: false,
-        backgroundColor: '#000000',
-        resizable: false,
-        movable: false,
-        minimizable: false,
-        maximizable: false,
-        fullscreenable: false,
-        skipTaskbar: true,
-        alwaysOnTop: true,
-        enableLargerThanScreen: true,
-        show: false,
-        webPreferences: {
-          preload: PRELOAD_PATH,
-          contextIsolation: true,
-          nodeIntegration: false,
-          sandbox: true,
-        },
-      });
+      const entry = overlayPool.get(display.id);
+      if (!entry || entry.win.isDestroyed()) continue;
 
-      overlay.setAlwaysOnTop(true, 'screen-saver');
-      overlay.setBounds(display.bounds);
+      const ownImageBytes = getPreviewJpegBytes(display.id);
+      if (!ownImageBytes) continue;
 
-      const wcId = overlay.webContents.id;
-      overlayWindows.set(display.id, overlay);
-      overlayDisplayByWebContents.set(wcId, display.id);
+      const overlay = entry.win;
+      const wcId = entry.webContentsId;
+      const isActiveMonitor = display.id === activeDisplay.id;
 
-      overlay.on('closed', () => {
-        overlayWindows.delete(display.id);
-        overlayDisplayByWebContents.delete(wcId);
-      });
-
-      const sessionPayload: OverlaySessionData = {
-        ownDisplayId: display.id,
-        displays: activeOverlaySnapshots,
+      let shown = false;
+      const revealWindow = () => {
+        if (shown || !isRegionCaptureActive || activeSessionId !== sessionId) return;
+        if (overlay.isDestroyed()) return;
+        shown = true;
+        pendingOverlayShowCallbacks.delete(wcId);
+        overlay.setAlwaysOnTop(true, 'screen-saver');
+        overlay.setBounds(display.bounds);
+        if (isActiveMonitor) {
+          overlay.show();
+          overlay.focus();
+        } else {
+          overlay.showInactive();
+        }
       };
 
-      overlay.once('ready-to-show', () => {
-        overlay.show();
-        if (display.id === activeDisplay.id) {
-          overlay.focus();
-        }
-        overlay.webContents.send('overlay:session-ready', sessionPayload);
-      });
+      pendingOverlayShowCallbacks.set(wcId, revealWindow);
+      // Safety fallback in case paint ACK is delayed
+      setTimeout(revealWindow, 120);
 
-      if (DEV_SERVER_URL) {
-        void overlay.loadURL(`${DEV_SERVER_URL}/overlay.html`);
-      } else {
-        void overlay.loadFile(join(DIST_DIR, 'overlay.html'));
-      }
+      const sessionPayload: OverlaySessionData = {
+        sessionId,
+        ownDisplayId: display.id,
+        ownImageBytes,
+        displays: activeOverlaySnapshots,
+      };
+      overlay.webContents.send('overlay:session-ready', sessionPayload);
     }
   } catch (err) {
     console.error('Failed to start region capture:', err);
-    closeAllOverlayWindows();
+    hideAllOverlayWindows();
     if (wasMainWindowVisibleBeforeCapture) {
       showAndFocusMainWindow();
     }
+  } finally {
+    isPreparingRegionCapture = false;
   }
 }
 
@@ -352,7 +572,7 @@ async function runFullscreenCapture(skipHide = false): Promise<CaptureDetail | n
 
   if (wasVisible && mainWindow) {
     mainWindow.hide();
-    await delay(140);
+    await delay(60);
   }
 
   if (!skipHide && settings.captureDelaySeconds > 0) {
@@ -372,8 +592,9 @@ async function runFullscreenCapture(skipHide = false): Promise<CaptureDetail | n
 function registerShortcuts() {
   globalShortcut.unregisterAll();
   const { shortcuts } = loadSettingsSync();
+  const useHook = Boolean(shortcuts.enableWindowsHook);
 
-  const tryRegister = (accelerator: string, handler: () => void): boolean => {
+  const tryRegisterStandard = (accelerator: string, handler: () => void): boolean => {
     const trimmed = accelerator.trim();
     if (!trimmed) return false;
     try {
@@ -383,27 +604,79 @@ function registerShortcuts() {
     }
   };
 
-  shortcutStatus.region = {
-    accelerator: formatAcceleratorLabel(shortcuts.region),
-    active: tryRegister(shortcuts.region, () => void beginRegionCapture()),
+  const usesWinModifier = (acc: string) =>
+    /(^|\+)(super|meta|win)(\+|$)/i.test(acc.trim());
+
+  const nativeEntries: Record<string, string> = {};
+
+  const registerOne = (
+    id: keyof ShortcutStatus,
+    accelerator: string,
+    handler: () => void,
+  ) => {
+    const trimmed = accelerator.trim();
+    if (!trimmed) {
+      shortcutStatus[id] = { accelerator: '', active: false, viaNativeHook: false };
+      return;
+    }
+
+    // If Windows hook is enabled and shortcut uses Win key, route straight to native hook
+    if (useHook && usesWinModifier(trimmed)) {
+      nativeEntries[id] = trimmed;
+      shortcutStatus[id] = {
+        accelerator: formatAcceleratorLabel(trimmed),
+        active: false,
+        viaNativeHook: false,
+      };
+      return;
+    }
+
+    const stdOk = tryRegisterStandard(trimmed, handler);
+    if (stdOk) {
+      shortcutStatus[id] = {
+        accelerator: formatAcceleratorLabel(trimmed),
+        active: true,
+        viaNativeHook: false,
+      };
+      return;
+    }
+
+    // Fallback to native hook if enabled (e.g., PrintScreen reserved by Windows 11)
+    if (useHook) {
+      nativeEntries[id] = trimmed;
+    }
+    shortcutStatus[id] = {
+      accelerator: formatAcceleratorLabel(trimmed),
+      active: false,
+      viaNativeHook: false,
+    };
   };
-  shortcutStatus.fullscreen = {
-    accelerator: formatAcceleratorLabel(shortcuts.fullscreen),
-    active: tryRegister(shortcuts.fullscreen, () => void runFullscreenCapture()),
-  };
-  shortcutStatus.window = {
-    accelerator: formatAcceleratorLabel(shortcuts.window),
-    active: tryRegister(shortcuts.window, () => {
-      showAndFocusMainWindow();
-      mainWindow?.webContents.send('bugshot:open-window-picker');
-    }),
-  };
-  shortcutStatus.printScreen = {
-    accelerator: 'PrintScreen',
-    active: shortcuts.enablePrintScreen
-      ? tryRegister('PrintScreen', () => void beginRegionCapture())
-      : false,
-  };
+
+  registerOne('region', shortcuts.region, () => void beginRegionCapture());
+  registerOne('fullscreen', shortcuts.fullscreen, () => void runFullscreenCapture());
+  registerOne('window', shortcuts.window, () => {
+    showAndFocusMainWindow();
+    mainWindow?.webContents.send('bugshot:open-window-picker');
+  });
+
+  if (shortcuts.enablePrintScreen) {
+    registerOne('printScreen', 'PrintScreen', () => void beginRegionCapture());
+  } else {
+    shortcutStatus.printScreen = {
+      accelerator: 'PrintScreen',
+      active: false,
+      viaNativeHook: false,
+    };
+  }
+
+  const hookRegistered = nativeHotkeyManager.syncHotkeys(nativeEntries, useHook);
+  for (const id of hookRegistered) {
+    const key = id as keyof ShortcutStatus;
+    if (shortcutStatus[key]) {
+      shortcutStatus[key].active = true;
+      shortcutStatus[key].viaNativeHook = true;
+    }
+  }
 }
 
 function refreshTrayMenu() {
@@ -508,6 +781,8 @@ async function applySettingsLive(settings: BugShotSettings): Promise<SettingsSta
     shortcuts: { ...shortcutStatus },
     effectiveCapturesFolder: getCapturesRootDir(),
     isPackaged: app.isPackaged,
+    windowsHookStatus: nativeHotkeyManager.getStatus(),
+    windowsHookAvailable: nativeHotkeyManager.isAvailable(),
   };
 }
 
@@ -517,6 +792,8 @@ function buildSettingsResponse(): SettingsStateResponse {
     shortcuts: { ...shortcutStatus },
     effectiveCapturesFolder: getCapturesRootDir(),
     isPackaged: app.isPackaged,
+    windowsHookStatus: nativeHotkeyManager.getStatus(),
+    windowsHookAvailable: nativeHotkeyManager.isAvailable(),
   };
 }
 
@@ -585,6 +862,41 @@ function registerIpcHandlers() {
     updateCaptureRecord(payload),
   );
   ipcMain.handle('workspace:delete', async (_e, id: string) => deleteCaptureRecord(id));
+  ipcMain.handle('workspace:delete-many', async (_e, ids: string[]) => {
+    let deleted = 0;
+    for (const id of ids) {
+      if (await deleteCaptureRecord(id)) {
+        deleted += 1;
+      }
+    }
+    return deleted;
+  });
+  ipcMain.handle('workspace:export-batch', async (_e, ids: string[]) => {
+    if (!mainWindow || ids.length === 0) return { exported: 0 };
+    const res = await dialog.showOpenDialog(mainWindow, {
+      title: `Exportar ${ids.length} ${ids.length === 1 ? 'captura' : 'capturas'} para pasta`,
+      properties: ['openDirectory', 'createDirectory'],
+    });
+    if (res.canceled || res.filePaths.length === 0) return { exported: 0 };
+
+    const targetDir = res.filePaths[0];
+    let exported = 0;
+    for (const id of ids) {
+      const detail = await getCaptureRecord(id);
+      if (!detail || !existsSync(detail.renderedPath)) continue;
+      const baseName =
+        detail.title.replace(/[<>:"/\\|?*]+/g, '_').trim().slice(0, 72) || `bugshot_${id}`;
+      let dest = join(targetDir, `${baseName}.png`);
+      let suffix = 2;
+      while (existsSync(dest)) {
+        dest = join(targetDir, `${baseName}_${suffix}.png`);
+        suffix += 1;
+      }
+      await copyFile(detail.renderedPath, dest);
+      exported += 1;
+    }
+    return { exported, folderPath: targetDir };
+  });
   ipcMain.handle('workspace:open-folder', async () => {
     const dir = await ensureCapturesDir();
     await shell.openPath(dir);
@@ -637,6 +949,10 @@ function registerIpcHandlers() {
     if (res.canceled || res.filePaths.length === 0) return null;
     return res.filePaths[0];
   });
+  ipcMain.handle('settings:set-shortcut-recording', async (_e, active: boolean) => {
+    const settings = loadSettingsSync();
+    return nativeHotkeyManager.setRecording(active, Boolean(settings.shortcuts.enableWindowsHook));
+  });
 
   ipcMain.handle('updates:get-state', async () => getUpdateState());
   ipcMain.handle('updates:check', async () => checkForUpdatesNow());
@@ -671,21 +987,45 @@ function registerIpcHandlers() {
     app.quit();
   });
 
-  // Overlay handlers
+  // Overlay lifecycle & IPC handlers
+  ipcMain.on('overlay:renderer-ready', (event) => {
+    const displayId = overlayDisplayByWebContents.get(event.sender.id);
+    if (displayId === undefined) return;
+    overlayPool.get(displayId)?.resolveReady();
+  });
+
+  ipcMain.on('overlay:painted', (event, sessionId: number) => {
+    if (sessionId !== activeSessionId) return;
+    const reveal = pendingOverlayShowCallbacks.get(event.sender.id);
+    if (reveal) {
+      reveal();
+    }
+  });
+
   ipcMain.handle('overlay:get-session', async (event): Promise<OverlaySessionData | null> => {
-    if (activeOverlaySnapshots.length === 0) return null;
+    if (!isRegionCaptureActive || activeOverlaySnapshots.length === 0) return null;
     const ownDisplayId =
       overlayDisplayByWebContents.get(event.sender.id) ?? activeOverlaySnapshots[0].displayId;
+    const ownImageBytes = getPreviewJpegBytes(ownDisplayId);
+    if (!ownImageBytes) return null;
     return {
+      sessionId: activeSessionId,
       ownDisplayId,
+      ownImageBytes,
       displays: activeOverlaySnapshots,
     };
   });
 
+  ipcMain.handle('overlay:get-display-image', async (_event, displayId: number) => {
+    if (!isRegionCaptureActive) return null;
+    return getPreviewJpegBytes(displayId);
+  });
+
   ipcMain.handle('overlay:focus-display', async (_e, displayId: number) => {
-    const target = overlayWindows.get(displayId);
-    if (target && !target.isDestroyed()) {
-      target.focus();
+    if (!isRegionCaptureActive) return;
+    const entry = overlayPool.get(displayId);
+    if (entry && !entry.win.isDestroyed() && entry.win.isVisible()) {
+      entry.win.focus();
     }
   });
 
@@ -695,7 +1035,7 @@ function registerIpcHandlers() {
       const captured =
         activeCapturedDisplays.get(payload.displayId) ??
         activeCapturedDisplays.values().next().value;
-      closeAllOverlayWindows();
+      hideAllOverlayWindows();
       if (!captured || payload.rect.width < 2 || payload.rect.height < 2) {
         if (wasMainWindowVisibleBeforeCapture) showAndFocusMainWindow();
         return;
@@ -709,7 +1049,7 @@ function registerIpcHandlers() {
     const captured =
       activeCapturedDisplays.get(displayId) ??
       activeCapturedDisplays.values().next().value;
-    closeAllOverlayWindows();
+    hideAllOverlayWindows();
     if (!captured) {
       await runFullscreenCapture(true);
       return;
@@ -718,7 +1058,7 @@ function registerIpcHandlers() {
   });
 
   ipcMain.handle('overlay:cancel', async () => {
-    closeAllOverlayWindows();
+    hideAllOverlayWindows();
     if (wasMainWindowVisibleBeforeCapture) {
       showAndFocusMainWindow();
     }
@@ -741,9 +1081,27 @@ if (!gotLock) {
     setupTray();
     createMainWindow(settings.startMinimizedToTray);
     initAutoUpdater(() => mainWindow);
+
+    // Pre-warm hidden overlay windows shortly after startup so first print is instant
+    setTimeout(() => {
+      if (!isQuitting) {
+        ensureOverlayPool();
+      }
+    }, 300);
+
+    screen.on('display-added', scheduleOverlayPoolSync);
+    screen.on('display-removed', scheduleOverlayPoolSync);
+    screen.on('display-metrics-changed', scheduleOverlayPoolSync);
+  });
+
+  app.on('before-quit', () => {
+    isQuitting = true;
+    nativeHotkeyManager.stop();
+    destroyAllOverlayWindows();
   });
 
   app.on('will-quit', () => {
+    nativeHotkeyManager.stop();
     globalShortcut.unregisterAll();
   });
 
