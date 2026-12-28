@@ -27,6 +27,7 @@ import { IconCopy, IconDownload, IconTrash } from './Icons';
 
 export interface ToolDefaults {
   color: string;
+  fillColor: string;
   highlightColor: string;
   highlightBlendMode: BlendMode;
   highlightOpacity: number;
@@ -41,6 +42,7 @@ export interface ToolDefaults {
   spotlightBlurStrength: number;
   spotlightShowOuterBorder: boolean;
   spotlightBorderColor: string;
+  spotlightOuterBorderColor: string;
   stampKind: StampKind;
   stampStyle: StampStyle;
   stampScale: number;
@@ -60,9 +62,12 @@ interface InspectorPanelProps {
   defaults: ToolDefaults;
   onChangeDefaults: (patch: Partial<ToolDefaults>) => void;
   selectedAnnotation: Annotation | null;
+  selectedCount: number;
   onUpdateAnnotation: (id: string, updater: (ann: Annotation) => Annotation) => void;
   onDeleteAnnotation: (id: string) => void;
   onDuplicateAnnotation: (id: string) => void;
+  onDeleteSelected: () => void;
+  onDuplicateSelected: () => void;
   evidenceFooter: EvidenceFooter;
   onChangeEvidenceFooter: (patch: Partial<EvidenceFooter>) => void;
   imageWidth: number;
@@ -91,9 +96,12 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   defaults,
   onChangeDefaults,
   selectedAnnotation,
+  selectedCount,
   onUpdateAnnotation,
   onDeleteAnnotation,
   onDuplicateAnnotation,
+  onDeleteSelected,
+  onDuplicateSelected,
   evidenceFooter,
   onChangeEvidenceFooter,
   imageWidth,
@@ -161,13 +169,22 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
           return {
             ...ann,
             color,
-            fillColor: ann.fillColor ? color : null,
           };
         }
         return { ...ann, color };
       });
     }
   };
+
+  const isMultiSelected = selectedCount > 1;
+  const isShapeWithFillContext =
+    selectedAnnotation?.type === 'rectangle' ||
+    selectedAnnotation?.type === 'ellipse' ||
+    (!selectedAnnotation && (activeTool === 'rectangle' || activeTool === 'ellipse'));
+  const currentSpotlightScope: SpotlightScope =
+    selectedAnnotation?.type === 'spotlight'
+      ? (selectedAnnotation.scope ?? 'whole')
+      : defaults.spotlightScope;
 
   const setStroke = (strokeWidth: number) => {
     onChangeDefaults({ strokeWidth });
@@ -189,7 +206,9 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
     selectedAnnotation?.type === 'stamp' ? selectedAnnotation.style : defaults.stampStyle;
 
   const showColorPicker =
-    activeTool !== 'crop' && (!isBlurContext || currentBlurMode === 'redact');
+    !isMultiSelected &&
+    activeTool !== 'crop' &&
+    (!isBlurContext || currentBlurMode === 'redact');
 
   return (
     <aside className="inspector">
@@ -197,17 +216,23 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
       <div className="inspector-section">
         <div className="inspector-heading">
           <span>
-            {selectedAnnotation
-              ? `Selecionado · ${selectedAnnotation.type}`
-              : `Ferramenta · ${activeTool}`}
+            {isMultiSelected
+              ? `Selecionados · ${selectedCount} itens`
+              : selectedAnnotation
+                ? `Selecionado · ${selectedAnnotation.type}`
+                : `Ferramenta · ${activeTool}`}
           </span>
-          {selectedAnnotation && (
+          {(selectedAnnotation || isMultiSelected) && (
             <div style={{ display: 'flex', gap: 4 }}>
               <button
                 type="button"
                 className="btn-icon"
                 style={{ width: 24, height: 24 }}
-                onClick={() => onDuplicateAnnotation(selectedAnnotation.id)}
+                onClick={() =>
+                  isMultiSelected
+                    ? onDuplicateSelected()
+                    : selectedAnnotation && onDuplicateAnnotation(selectedAnnotation.id)
+                }
                 title="Duplicar (Ctrl+D)"
               >
                 <IconCopy size={13} />
@@ -216,7 +241,11 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 type="button"
                 className="btn-icon"
                 style={{ width: 24, height: 24, color: '#fca5a5' }}
-                onClick={() => onDeleteAnnotation(selectedAnnotation.id)}
+                onClick={() =>
+                  isMultiSelected
+                    ? onDeleteSelected()
+                    : selectedAnnotation && onDeleteAnnotation(selectedAnnotation.id)
+                }
                 title="Excluir (Del)"
               >
                 <IconTrash size={13} />
@@ -225,8 +254,36 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
           )}
         </div>
 
+        {isMultiSelected && (
+          <div className="field-col" style={{ gap: 8 }}>
+            <span className="field-hint">
+              {selectedCount} elementos selecionados. Arraste qualquer um para mover o grupo ou use as ações abaixo.
+            </span>
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                style={{ height: 30, fontSize: 12 }}
+                onClick={onDuplicateSelected}
+              >
+                <IconCopy size={13} />
+                <span>Duplicar</span>
+              </button>
+              <button
+                type="button"
+                className="btn btn-danger"
+                style={{ height: 30, fontSize: 12 }}
+                onClick={onDeleteSelected}
+              >
+                <IconTrash size={13} />
+                <span>Excluir ({selectedCount})</span>
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* QA Stamp Controls */}
-        {isStampContext && (
+        {!isMultiSelected && isStampContext && (
           <>
             <div className="field-col">
               <span>Carimbo QA (1 clique no canvas)</span>
@@ -399,7 +456,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
         )}
 
         {/* Spotlight Controls (Effect: Dim/Blur/Both + Scope: Whole/Region) */}
-        {isSpotlightContext && (() => {
+        {!isMultiSelected && isSpotlightContext && (() => {
           const curEffect: SpotlightEffect =
             selectedAnnotation?.type === 'spotlight'
               ? (selectedAnnotation.effect ?? 'dim')
@@ -475,6 +532,8 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                                 ...ann,
                                 scope: 'region',
                                 showOuterBorder: ann.showOuterBorder ?? true,
+                                outerBorderColor:
+                                  ann.outerBorderColor ?? defaults.spotlightOuterBorderColor,
                                 scopeRegion:
                                   ann.scopeRegion ??
                                   createDefaultScopeRegion(
@@ -553,24 +612,45 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
               )}
 
               {curScope === 'region' && (
-                <div className="field-row">
-                  <span>Borda na área externa</span>
-                  <button
-                    type="button"
-                    className={`toggle-btn ${curOuterBorder ? 'on' : ''}`}
-                    onClick={() => {
-                      const next = !curOuterBorder;
-                      onChangeDefaults({ spotlightShowOuterBorder: next });
-                      if (selectedAnnotation?.type === 'spotlight') {
-                        onUpdateAnnotation(selectedAnnotation.id, (ann) =>
-                          ann.type === 'spotlight' ? { ...ann, showOuterBorder: next } : ann,
-                        );
+                <>
+                  <div className="field-row">
+                    <span>Borda na área externa</span>
+                    <button
+                      type="button"
+                      className={`toggle-btn ${curOuterBorder ? 'on' : ''}`}
+                      onClick={() => {
+                        const next = !curOuterBorder;
+                        onChangeDefaults({ spotlightShowOuterBorder: next });
+                        if (selectedAnnotation?.type === 'spotlight') {
+                          onUpdateAnnotation(selectedAnnotation.id, (ann) =>
+                            ann.type === 'spotlight' ? { ...ann, showOuterBorder: next } : ann,
+                          );
+                        }
+                      }}
+                    >
+                      <span className="toggle-knob" />
+                    </button>
+                  </div>
+
+                  {curOuterBorder && (
+                    <ColorPicker
+                      label="Cor da borda externa"
+                      value={
+                        selectedAnnotation?.type === 'spotlight'
+                          ? (selectedAnnotation.outerBorderColor ?? selectedAnnotation.color)
+                          : defaults.spotlightOuterBorderColor
                       }
-                    }}
-                  >
-                    <span className="toggle-knob" />
-                  </button>
-                </div>
+                      onChange={(outerBorderColor) => {
+                        onChangeDefaults({ spotlightOuterBorderColor: outerBorderColor });
+                        if (selectedAnnotation?.type === 'spotlight') {
+                          onUpdateAnnotation(selectedAnnotation.id, (ann) =>
+                            ann.type === 'spotlight' ? { ...ann, outerBorderColor } : ann,
+                          );
+                        }
+                      }}
+                    />
+                  )}
+                </>
               )}
 
               {selectedAnnotation?.type === 'spotlight' && (
@@ -607,8 +687,12 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 : isBlurContext
                   ? 'Cor da tarja sólida'
                   : isSpotlightContext
-                    ? 'Cor da borda de foco'
-                    : 'Cor'
+                    ? currentSpotlightScope === 'region'
+                      ? 'Cor da borda interna'
+                      : 'Cor da borda de foco'
+                    : isShapeWithFillContext
+                      ? 'Cor da linha'
+                      : 'Cor'
             }
             value={activeColor}
             onChange={setColor}
@@ -616,7 +700,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
         )}
 
         {/* Highlight Filter / Blend Mode controls */}
-        {isHighlightContext && (
+        {!isMultiSelected && isHighlightContext && (
           <>
             <div className="field-col">
               <span>Filtro do marca-texto</span>
@@ -684,7 +768,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
         )}
 
         {/* Loupe Controls (4 Shapes + Optional Pointer + Zoom + Corner Radius) */}
-        {isLoupeContext && (
+        {!isMultiSelected && isLoupeContext && (
           <>
             <div className="field-col">
               <span>Formato da lupa</span>
@@ -917,7 +1001,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
         )}
 
         {/* Blur / Pixelate / Solid Redact options */}
-        {isBlurContext && (
+        {!isMultiSelected && isBlurContext && (
           <>
             <div className="field-col">
               <span>Modo de censura</span>
@@ -995,7 +1079,8 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
         )}
 
         {/* Stroke width */}
-        {!isBlurContext &&
+        {!isMultiSelected &&
+          !isBlurContext &&
           !isHighlightContext &&
           !isStampContext &&
           selectedAnnotation?.type !== 'text' &&
@@ -1012,7 +1097,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
               </div>
               <input
                 type="range"
-                min={isSpotlightContext ? 0 : 2}
+                min={isSpotlightContext ? 0 : 1}
                 max={isSpotlightContext ? 8 : 14}
                 className="range-input"
                 value={activeStroke}
@@ -1021,15 +1106,19 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
             </div>
           )}
 
-        {/* Fill toggle + Filter/Blend Mode options for Rect & Ellipse */}
-        {(selectedAnnotation?.type === 'rectangle' ||
-          selectedAnnotation?.type === 'ellipse' ||
-          (!selectedAnnotation && (activeTool === 'rectangle' || activeTool === 'ellipse'))) && (() => {
+        {/* Fill toggle + independent Fill Color + Filter/Blend Mode options for Rect & Ellipse */}
+        {!isMultiSelected && isShapeWithFillContext && (() => {
           const isFilled =
             selectedAnnotation &&
             (selectedAnnotation.type === 'rectangle' || selectedAnnotation.type === 'ellipse')
               ? Boolean(selectedAnnotation.fillColor)
               : defaults.filled;
+          const currentFillColor =
+            selectedAnnotation &&
+            (selectedAnnotation.type === 'rectangle' || selectedAnnotation.type === 'ellipse') &&
+            selectedAnnotation.fillColor
+              ? selectedAnnotation.fillColor
+              : defaults.fillColor;
           const currentFillBlend: BlendMode =
             selectedAnnotation &&
             (selectedAnnotation.type === 'rectangle' || selectedAnnotation.type === 'ellipse')
@@ -1058,7 +1147,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                         if (ann.type !== 'rectangle' && ann.type !== 'ellipse') return ann;
                         return {
                           ...ann,
-                          fillColor: ann.fillColor ? null : ann.color,
+                          fillColor: ann.fillColor ? null : defaults.fillColor,
                           fillBlendMode: ann.fillBlendMode ?? defaults.fillBlendMode,
                           fillOpacity: ann.fillOpacity ?? defaults.fillOpacity,
                         };
@@ -1074,6 +1163,24 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
 
               {isFilled && (
                 <>
+                  <ColorPicker
+                    label="Cor do preenchimento"
+                    value={currentFillColor}
+                    onChange={(fillColor) => {
+                      onChangeDefaults({ fillColor });
+                      if (
+                        selectedAnnotation &&
+                        (selectedAnnotation.type === 'rectangle' ||
+                          selectedAnnotation.type === 'ellipse')
+                      ) {
+                        onUpdateAnnotation(selectedAnnotation.id, (ann) =>
+                          ann.type === 'rectangle' || ann.type === 'ellipse'
+                            ? { ...ann, fillColor }
+                            : ann,
+                        );
+                      }
+                    }}
+                  />
                   <div className="field-col">
                     <span>Filtro do preenchimento</span>
                     <div className="blend-mode-grid">

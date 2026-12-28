@@ -1039,14 +1039,14 @@ function drawSpotlights(
     }
     ctx.restore();
 
-    // Outer boundary border (optional — enabled by default in region scope!)
+    // Outer boundary border (optional — enabled by default in region scope, with independent color!)
     if ((s.showOuterBorder ?? true) && s.strokeWidth > 0) {
       ctx.save();
       ctx.globalAlpha = s.opacity;
       ctx.shadowColor = 'rgba(0, 0, 0, 0.32)';
       ctx.shadowBlur = 8;
       roundedRectPath(ctx, outer.x, outer.y, outer.width, outer.height, s.borderRadius ?? 8);
-      ctx.strokeStyle = s.color;
+      ctx.strokeStyle = s.outerBorderColor ?? s.color;
       ctx.lineWidth = s.strokeWidth;
       ctx.stroke();
       ctx.restore();

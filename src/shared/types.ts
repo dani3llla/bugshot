@@ -143,6 +143,7 @@ export interface SpotlightAnnotation extends AnnotationBase {
   scope?: SpotlightScope;
   scopeRegion?: Rect;
   showOuterBorder?: boolean;
+  outerBorderColor?: string;
   dimOpacity: number;
   blurStrength?: number;
   borderRadius: number;

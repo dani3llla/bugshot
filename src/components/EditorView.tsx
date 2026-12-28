@@ -92,6 +92,14 @@ const TOOLS: { id: AnnotationTool; label: string; key: string; icon: React.React
 type DragMode =
   | { kind: 'create'; start: Point; draft: Annotation }
   | { kind: 'move'; id: string; start: Point; initial: Annotation; moveWholeSpotlight?: boolean }
+  | { kind: 'move-multi'; start: Point; initials: Map<string, Annotation> }
+  | {
+      kind: 'marquee';
+      start: Point;
+      rect: Rect;
+      additive: boolean;
+      initialSelectedIds: string[];
+    }
   | { kind: 'resize'; id: string; handle: ResizeHandleId; start: Point; initial: Annotation }
   | {
       kind: 'spotlight-scope-resize';
@@ -105,6 +113,23 @@ type DragMode =
   | { kind: 'arrow-end'; id: string; initial: Annotation }
   | { kind: 'loupe-pointer'; id: string; initial: LoupeAnnotation }
   | { kind: 'crop'; start: Point; rect: Rect };
+
+function rectsIntersect(a: Rect, b: Rect): boolean {
+  return (
+    a.x <= b.x + b.width &&
+    a.x + a.width >= b.x &&
+    a.y <= b.y + b.height &&
+    a.y + a.height >= b.y
+  );
+}
+
+function annotationIntersectsRect(ann: Annotation, rect: Rect): boolean {
+  if (rectsIntersect(rect, getAnnotationBounds(ann))) return true;
+  if (ann.type === 'spotlight' && ann.scope === 'region' && ann.scopeRegion) {
+    if (rectsIntersect(rect, ann.scopeRegion)) return true;
+  }
+  return false;
+}
 
 function defaultLoupeDimensions(shape: LoupeShape): { width: number; height: number } {
   switch (shape) {
@@ -192,8 +217,8 @@ function computeResizedBox(
   dx: number,
   dy: number,
   lockedAspect: number | null,
+  minSize = 6,
 ): Rect {
-  const minSize = 28;
   let left = initial.x;
   let right = initial.x + initial.width;
   let top = initial.y;
@@ -265,7 +290,16 @@ export const EditorView: React.FC<EditorViewProps> = ({
   const [future, setFuture] = useState<EditorSnapshot[]>([]);
 
   const [activeTool, setActiveTool] = useState<AnnotationTool>('arrow');
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [rawSelectedIds, setSelectedIds] = useState<string[]>([]);
+  const selectedIds = useMemo(() => {
+    const existing = new Set(annotations.map((a) => a.id));
+    return rawSelectedIds.filter((id) => existing.has(id));
+  }, [rawSelectedIds, annotations]);
+  const selectedId = selectedIds.length === 1 ? selectedIds[0] : null;
+  const setSelectedId = useCallback((id: string | null) => {
+    setSelectedIds(id ? [id] : []);
+  }, []);
+  const selectedIdSet = useMemo(() => new Set(selectedIds), [selectedIds]);
   const [zoom, setZoom] = useState<number>(1);
   const [dirty, setDirty] = useState(false);
 
@@ -278,10 +312,11 @@ export const EditorView: React.FC<EditorViewProps> = ({
 
   const [defaults, setDefaults] = useState<ToolDefaults>({
     color: '#fb1c23',
+    fillColor: '#ffea00',
     highlightColor: '#ffea00',
     highlightBlendMode: 'multiply',
     highlightOpacity: 1,
-    strokeWidth: 4,
+    strokeWidth: 2,
     fontSize: 20,
     blurMode: 'pixelate',
     blurStrength: 12,
@@ -292,6 +327,7 @@ export const EditorView: React.FC<EditorViewProps> = ({
     spotlightBlurStrength: 9,
     spotlightShowOuterBorder: true,
     spotlightBorderColor: '#fb1c23',
+    spotlightOuterBorderColor: '#fb1c23',
     stampKind: 'fail',
     stampStyle: 'badge',
     stampScale: 1,
@@ -452,7 +488,22 @@ export const EditorView: React.FC<EditorViewProps> = ({
     renderComposition(ctx, sourceImage, crop, displayedAnnotations, frameStyle, evidenceFooter);
 
     const pad = outputDims.pad;
-    if (selectedAnnotation && activeTool !== 'crop') {
+    if (selectedIds.length > 1 && activeTool !== 'crop') {
+      ctx.save();
+      ctx.translate(pad, pad);
+      ctx.strokeStyle = '#818cf8';
+      ctx.fillStyle = 'rgba(99, 102, 241, 0.08)';
+      ctx.lineWidth = Math.max(1.5, 1.5 / zoom);
+      ctx.setLineDash([5 / zoom, 4 / zoom]);
+      for (const ann of displayedAnnotations) {
+        if (!selectedIdSet.has(ann.id)) continue;
+        const b = getAnnotationBounds(ann);
+        ctx.fillRect(b.x - 4, b.y - 4, b.width + 8, b.height + 8);
+        ctx.strokeRect(b.x - 4, b.y - 4, b.width + 8, b.height + 8);
+      }
+      ctx.setLineDash([]);
+      ctx.restore();
+    } else if (selectedAnnotation && activeTool !== 'crop') {
       ctx.save();
       ctx.translate(pad, pad);
       const b = getAnnotationBounds(selectedAnnotation);
@@ -509,6 +560,18 @@ export const EditorView: React.FC<EditorViewProps> = ({
       ctx.restore();
     }
 
+    if (dragState?.kind === 'marquee' && (dragState.rect.width > 1 || dragState.rect.height > 1)) {
+      const m = dragState.rect;
+      ctx.save();
+      ctx.translate(pad, pad);
+      ctx.fillStyle = 'rgba(99, 102, 241, 0.16)';
+      ctx.fillRect(m.x, m.y, m.width, m.height);
+      ctx.strokeStyle = '#818cf8';
+      ctx.lineWidth = Math.max(1.25, 1.5 / zoom);
+      ctx.strokeRect(m.x, m.y, m.width, m.height);
+      ctx.restore();
+    }
+
     const cropOverlay = dragState?.kind === 'crop' ? dragState.rect : pendingCrop;
     if (activeTool === 'crop' && cropOverlay && cropOverlay.width > 2 && cropOverlay.height > 2) {
       ctx.save();
@@ -541,6 +604,8 @@ export const EditorView: React.FC<EditorViewProps> = ({
     frameStyle,
     evidenceFooter,
     selectedAnnotation,
+    selectedIds,
+    selectedIdSet,
     activeTool,
     dragState,
     pendingCrop,
@@ -652,8 +717,28 @@ export const EditorView: React.FC<EditorViewProps> = ({
       }
 
       const hit = hitTestAnnotation(annotations, pt, Math.max(10, 10 / zoom));
-      setSelectedId(hit?.id ?? null);
+      const additive = e.shiftKey || e.ctrlKey || e.metaKey;
       if (hit) {
+        if (additive) {
+          setSelectedIds((prev) =>
+            prev.includes(hit.id)
+              ? prev.filter((id) => id !== hit.id)
+              : [...prev, hit.id],
+          );
+          return;
+        }
+
+        // If user grabs an item that is already part of a multi-selection, drag the whole group
+        if (selectedIds.length > 1 && selectedIdSet.has(hit.id)) {
+          const initials = new Map<string, Annotation>();
+          for (const ann of annotations) {
+            if (selectedIdSet.has(ann.id)) initials.set(ann.id, ann);
+          }
+          setDragState({ kind: 'move-multi', start: pt, initials });
+          return;
+        }
+
+        setSelectedId(hit.id);
         let moveWholeSpotlight = true;
         if (hit.type === 'spotlight' && hit.scope === 'region') {
           const insideInner =
@@ -661,8 +746,6 @@ export const EditorView: React.FC<EditorViewProps> = ({
             pt.x <= hit.x + hit.width &&
             pt.y >= hit.y &&
             pt.y <= hit.y + hit.height;
-          // Dragging inside the sharp inner cutout moves only the inner focus window;
-          // dragging inside the outer blurred/dimmed ring moves both together!
           moveWholeSpotlight = !insideInner;
         }
         setDragState({
@@ -671,6 +754,18 @@ export const EditorView: React.FC<EditorViewProps> = ({
           start: pt,
           initial: hit,
           moveWholeSpotlight,
+        });
+      } else {
+        // Windows-style drag marquee selection box on empty canvas
+        if (!additive) {
+          setSelectedIds([]);
+        }
+        setDragState({
+          kind: 'marquee',
+          start: pt,
+          rect: { x: pt.x, y: pt.y, width: 0, height: 0 },
+          additive,
+          initialSelectedIds: additive ? selectedIds : [],
         });
       }
       return;
@@ -867,7 +962,7 @@ export const EditorView: React.FC<EditorViewProps> = ({
           color: defaults.color,
           strokeWidth: defaults.strokeWidth,
           opacity: 1,
-          fillColor: defaults.filled ? defaults.color : null,
+          fillColor: defaults.filled ? defaults.fillColor : null,
           fillBlendMode: defaults.fillBlendMode,
           fillOpacity: defaults.fillOpacity,
           borderRadius: 6,
@@ -885,7 +980,7 @@ export const EditorView: React.FC<EditorViewProps> = ({
           color: defaults.color,
           strokeWidth: defaults.strokeWidth,
           opacity: 1,
-          fillColor: defaults.filled ? defaults.color : null,
+          fillColor: defaults.filled ? defaults.fillColor : null,
           fillBlendMode: defaults.fillBlendMode,
           fillOpacity: defaults.fillOpacity,
           shadow: defaults.shadow,
@@ -932,11 +1027,12 @@ export const EditorView: React.FC<EditorViewProps> = ({
           effect: defaults.spotlightEffect,
           scope: defaults.spotlightScope,
           showOuterBorder: defaults.spotlightShowOuterBorder,
+          outerBorderColor: defaults.spotlightOuterBorderColor,
           dimOpacity: defaults.spotlightDimOpacity,
           blurStrength: defaults.spotlightBlurStrength,
           borderRadius: 6,
           color: defaults.spotlightBorderColor,
-          strokeWidth: 2,
+          strokeWidth: defaults.strokeWidth,
           opacity: 1,
         };
         break;
@@ -959,7 +1055,7 @@ export const EditorView: React.FC<EditorViewProps> = ({
             zoom: defaults.loupeZoom,
             borderRadius: 12,
             color: defaults.color,
-            strokeWidth: Math.max(3, defaults.strokeWidth),
+            strokeWidth: defaults.strokeWidth,
             opacity: 1,
             shadow: defaults.shadow,
             showPointer: true,
@@ -978,7 +1074,7 @@ export const EditorView: React.FC<EditorViewProps> = ({
             zoom: defaults.loupeZoom,
             borderRadius: 12,
             color: defaults.color,
-            strokeWidth: Math.max(3, defaults.strokeWidth),
+            strokeWidth: defaults.strokeWidth,
             opacity: 1,
             shadow: defaults.shadow,
             showPointer: false,
@@ -1048,6 +1144,34 @@ export const EditorView: React.FC<EditorViewProps> = ({
       return;
     }
 
+    if (dragState.kind === 'marquee') {
+      const nextRect = normalizeRect(dragState.start.x, dragState.start.y, pt.x, pt.y);
+      setDragState({ ...dragState, rect: nextRect });
+      if (nextRect.width >= 3 || nextRect.height >= 3) {
+        const matched = annotations
+          .filter((ann) => annotationIntersectsRect(ann, nextRect))
+          .map((ann) => ann.id);
+        if (dragState.additive) {
+          setSelectedIds(Array.from(new Set([...dragState.initialSelectedIds, ...matched])));
+        } else {
+          setSelectedIds(matched);
+        }
+      }
+      return;
+    }
+
+    if (dragState.kind === 'move-multi') {
+      const dx = pt.x - dragState.start.x;
+      const dy = pt.y - dragState.start.y;
+      setAnnotations((prev) =>
+        prev.map((a) => {
+          const orig = dragState.initials.get(a.id);
+          return orig ? translateAnnotation(orig, dx, dy) : a;
+        }),
+      );
+      return;
+    }
+
     if (dragState.kind === 'move') {
       const dx = pt.x - dragState.start.x;
       const dy = pt.y - dragState.start.y;
@@ -1112,6 +1236,7 @@ export const EditorView: React.FC<EditorViewProps> = ({
           dx,
           dy,
           lockedAspect,
+          init.type === 'loupe' ? 16 : 6,
         );
         setAnnotations((prev) =>
           prev.map((a) => (a.id === dragState.id ? { ...a, ...nextBox } : a)),
@@ -1226,6 +1351,28 @@ export const EditorView: React.FC<EditorViewProps> = ({
       return;
     }
 
+    if (dragState.kind === 'marquee') {
+      if (dragState.rect.width < 3 && dragState.rect.height < 3 && !dragState.additive) {
+        setSelectedIds([]);
+      }
+      setDragState(null);
+      return;
+    }
+
+    if (dragState.kind === 'move-multi') {
+      setPast((prev) => [
+        ...prev.slice(-49),
+        {
+          annotations: annotations.map((a) => dragState.initials.get(a.id) ?? a),
+          crop,
+        },
+      ]);
+      setFuture([]);
+      setDirty(true);
+      setDragState(null);
+      return;
+    }
+
     if (dragState.kind === 'create') {
       const d = dragState.draft;
       const valid =
@@ -1237,8 +1384,8 @@ export const EditorView: React.FC<EditorViewProps> = ({
           d.type === 'highlight' ||
           d.type === 'blur' ||
           d.type === 'spotlight') &&
-          d.width >= 6 &&
-          d.height >= 6);
+          d.width >= 4 &&
+          d.height >= 4);
       if (valid) {
         commitHistory([...annotations, d], crop);
         setSelectedId(d.id);
@@ -1400,10 +1547,20 @@ export const EditorView: React.FC<EditorViewProps> = ({
         annotations.filter((a) => a.id !== id),
         crop,
       );
-      if (selectedId === id) setSelectedId(null);
+      setSelectedIds((prev) => prev.filter((itemId) => itemId !== id));
     },
-    [annotations, crop, selectedId, commitHistory],
+    [annotations, crop, commitHistory],
   );
+
+  const deleteSelectedAnnotations = useCallback(() => {
+    if (selectedIds.length === 0) return;
+    const toRemove = new Set(selectedIds);
+    commitHistory(
+      annotations.filter((a) => !toRemove.has(a.id)),
+      crop,
+    );
+    setSelectedIds([]);
+  }, [annotations, crop, selectedIds, commitHistory]);
 
   const duplicateAnnotation = useCallback(
     (id: string) => {
@@ -1416,8 +1573,24 @@ export const EditorView: React.FC<EditorViewProps> = ({
       commitHistory([...annotations, copy], crop);
       setSelectedId(copy.id);
     },
-    [annotations, crop, commitHistory],
+    [annotations, crop, commitHistory, setSelectedId],
   );
+
+  const duplicateSelectedAnnotations = useCallback(() => {
+    if (selectedIds.length === 0) return;
+    const targets = annotations.filter((a) => selectedIdSet.has(a.id));
+    if (targets.length === 0) return;
+    let stepNum = nextStepNumber(annotations);
+    const copies = targets.map((t) => {
+      const copy = translateAnnotation({ ...t, id: makeId() }, 18, 18);
+      if (copy.type === 'step') {
+        copy.number = stepNum++;
+      }
+      return copy;
+    });
+    commitHistory([...annotations, ...copies], crop);
+    setSelectedIds(copies.map((c) => c.id));
+  }, [annotations, crop, selectedIds.length, selectedIdSet, commitHistory]);
 
   // Handle TitleBar X / close requests: confirm before discarding unsaved edits
   useEffect(() => {
@@ -1468,18 +1641,24 @@ export const EditorView: React.FC<EditorViewProps> = ({
         });
         return;
       }
-      if (ctrl && e.key.toLowerCase() === 'd' && selectedId) {
+      if (ctrl && e.key.toLowerCase() === 'a' && annotations.length > 0) {
         e.preventDefault();
-        duplicateAnnotation(selectedId);
+        setActiveTool('select');
+        setSelectedIds(annotations.map((a) => a.id));
         return;
       }
-      if ((e.key === 'Delete' || e.key === 'Backspace') && selectedId) {
+      if (ctrl && e.key.toLowerCase() === 'd' && selectedIds.length > 0) {
         e.preventDefault();
-        deleteAnnotation(selectedId);
+        duplicateSelectedAnnotations();
+        return;
+      }
+      if ((e.key === 'Delete' || e.key === 'Backspace') && selectedIds.length > 0) {
+        e.preventDefault();
+        deleteSelectedAnnotations();
         return;
       }
       if (e.key === 'Escape') {
-        setSelectedId(null);
+        setSelectedIds([]);
         setPendingCrop(null);
         setActiveTool('select');
         return;
@@ -1508,14 +1687,16 @@ export const EditorView: React.FC<EditorViewProps> = ({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
     showCloseConfirm,
+    annotations,
     undo,
     redo,
     handleCopy,
     saveToWorkspace,
     onToast,
-    selectedId,
-    deleteAnnotation,
-    duplicateAnnotation,
+    selectedIds,
+    deleteSelectedAnnotations,
+    duplicateSelectedAnnotations,
+    setSelectedId,
   ]);
 
   const handleBack = async () => {
@@ -1757,6 +1938,7 @@ export const EditorView: React.FC<EditorViewProps> = ({
           defaults={defaults}
           onChangeDefaults={(patch) => setDefaults((d) => ({ ...d, ...patch }))}
           selectedAnnotation={selectedAnnotation}
+          selectedCount={selectedIds.length}
           onUpdateAnnotation={(id, updater) => {
             commitHistory(
               annotations.map((a) => (a.id === id ? updater(a) : a)),
@@ -1765,6 +1947,8 @@ export const EditorView: React.FC<EditorViewProps> = ({
           }}
           onDeleteAnnotation={deleteAnnotation}
           onDuplicateAnnotation={duplicateAnnotation}
+          onDeleteSelected={deleteSelectedAnnotations}
+          onDuplicateSelected={duplicateSelectedAnnotations}
           evidenceFooter={evidenceFooter}
           onChangeEvidenceFooter={(patch) => {
             setEvidenceFooter((prev) => ({ ...prev, ...patch }));
