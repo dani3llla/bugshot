@@ -34,6 +34,7 @@ import {
   type CapturedDisplay,
 } from './capture';
 import { WindowsNativeHotkeyManager } from './nativeHotkey';
+import { fetchRawRegionsSnapshot, resolveRegionsForDisplays } from './regions';
 import { loadSettingsSync, resetAllSettings, saveSettings } from './settings';
 import {
   createCaptureRecord,
@@ -483,25 +484,35 @@ async function beginRegionCapture() {
   try {
     const cursor = screen.getCursorScreenPoint();
     const activeDisplay = screen.getDisplayNearestPoint(cursor);
+    // Run Windows region detection in parallel with screen capture (zero extra latency!)
+    const rawRegionsPromise = fetchRawRegionsSnapshot();
     const capturedList = await captureAllDisplays();
 
     const poolEntries = ensureOverlayPool(capturedList.map((c) => c.display));
-    await Promise.all(poolEntries.map((entry) => entry.readyPromise));
+    const [regionHintsMap] = await Promise.all([
+      resolveRegionsForDisplays(rawRegionsPromise, capturedList),
+      ...poolEntries.map((entry) => entry.readyPromise),
+    ]);
 
     const sessionId = ++activeSessionId;
     activeCapturedDisplays = new Map(capturedList.map((c) => [c.display.id, c]));
     activeOverlayPreviewCache.clear();
-    activeOverlaySnapshots = capturedList.map((c) => ({
-      displayId: c.display.id,
-      index: c.index,
-      label: c.label,
-      isPrimary: c.isPrimary,
-      displayWidth: c.display.bounds.width,
-      displayHeight: c.display.bounds.height,
-      scaleFactor: c.display.scaleFactor,
-      imageWidth: c.imageWidth,
-      imageHeight: c.imageHeight,
-    }));
+    activeOverlaySnapshots = capturedList.map((c) => {
+      const hints = regionHintsMap.get(c.display.id);
+      return {
+        displayId: c.display.id,
+        index: c.index,
+        label: c.label,
+        isPrimary: c.isPrimary,
+        displayWidth: c.display.bounds.width,
+        displayHeight: c.display.bounds.height,
+        scaleFactor: c.display.scaleFactor,
+        imageWidth: c.imageWidth,
+        imageHeight: c.imageHeight,
+        workArea: hints?.workArea,
+        suggestedWindows: hints?.suggestedWindows ?? [],
+      };
+    });
 
     isRegionCaptureActive = true;
     pendingOverlayShowCallbacks.clear();
@@ -781,6 +792,7 @@ async function applySettingsLive(settings: BugShotSettings): Promise<SettingsSta
     shortcuts: { ...shortcutStatus },
     effectiveCapturesFolder: getCapturesRootDir(),
     isPackaged: app.isPackaged,
+    appVersion: app.getVersion(),
     windowsHookStatus: nativeHotkeyManager.getStatus(),
     windowsHookAvailable: nativeHotkeyManager.isAvailable(),
   };
@@ -792,6 +804,7 @@ function buildSettingsResponse(): SettingsStateResponse {
     shortcuts: { ...shortcutStatus },
     effectiveCapturesFolder: getCapturesRootDir(),
     isPackaged: app.isPackaged,
+    appVersion: app.getVersion(),
     windowsHookStatus: nativeHotkeyManager.getStatus(),
     windowsHookAvailable: nativeHotkeyManager.isAvailable(),
   };
@@ -1079,7 +1092,8 @@ if (!gotLock) {
     registerIpcHandlers();
     registerShortcuts();
     setupTray();
-    createMainWindow(settings.startMinimizedToTray);
+    const hasUnseenReleaseNotes = settings.lastSeenVersion !== app.getVersion();
+    createMainWindow(settings.startMinimizedToTray && !hasUnseenReleaseNotes);
     initAutoUpdater(() => mainWindow);
 
     // Pre-warm hidden overlay windows shortly after startup so first print is instant

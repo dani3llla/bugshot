@@ -53,12 +53,71 @@ async function decodeJpegBytes(bytes: Uint8Array): Promise<ImageBitmap> {
   return await createImageBitmap(blob);
 }
 
+interface SuggestedCandidate {
+  rect: Rect;
+  label: string;
+}
+
+function pointInRect(x: number, y: number, r: Rect): boolean {
+  return x >= r.x && x <= r.x + r.width && y >= r.y && y <= r.y + r.height;
+}
+
+function rectsSimilar(a: Rect, b: Rect, tol = 14): boolean {
+  return (
+    Math.abs(a.x - b.x) <= tol &&
+    Math.abs(a.y - b.y) <= tol &&
+    Math.abs(a.width - b.width) <= tol &&
+    Math.abs(a.height - b.height) <= tol
+  );
+}
+
+function resolveSuggestedCandidates(
+  display: OverlayDisplaySnapshot,
+  imgX: number,
+  imgY: number,
+): { candidates: SuggestedCandidate[]; windowKey: string } {
+  const candidates: SuggestedCandidate[] = [];
+  const pushUnique = (rect: Rect | undefined, label: string) => {
+    if (!rect || rect.width < 12 || rect.height < 12) return;
+    if (candidates.some((c) => rectsSimilar(c.rect, rect, 14))) return;
+    candidates.push({ rect, label });
+  };
+
+  let windowKey = 'desktop';
+  const windows = display.suggestedWindows ?? [];
+  for (let i = 0; i < windows.length; i++) {
+    const win = windows[i];
+    if (!pointInRect(imgX, imgY, win.bounds)) continue;
+    windowKey = `win_${i}`;
+
+    // Frontmost window under cursor: prefer large content pane (already filtered >= 220x140), then full window
+    const matchingPanes = (win.panes ?? []).filter((p) => pointInRect(imgX, imgY, p));
+    for (const pane of matchingPanes) {
+      pushUnique(pane, 'Área');
+    }
+    pushUnique(win.bounds, 'Janela');
+    break;
+  }
+
+  if (display.workArea && pointInRect(imgX, imgY, display.workArea)) {
+    pushUnique(display.workArea, 'Área de trabalho');
+  }
+  pushUnique(
+    { x: 0, y: 0, width: display.imageWidth, height: display.imageHeight },
+    'Tela inteira',
+  );
+
+  return { candidates, windowKey };
+}
+
 export const CaptureOverlay: React.FC = () => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const bitmapsRef = useRef<Map<number, ImageBitmap>>(new Map());
   const pixelProbeCtxRef = useRef<CanvasRenderingContext2D | null>(null);
   const activeSessionIdRef = useRef<number>(0);
   const paintedSessionIdRef = useRef<number>(0);
+  const clickedSuggestedRef = useRef<Rect | null>(null);
+  const lastWindowKeyRef = useRef<string>('');
 
   const [session, setSession] = useState<OverlaySessionData | null>(null);
   const [viewedDisplayId, setViewedDisplayId] = useState<number | null>(null);
@@ -68,6 +127,8 @@ export const CaptureOverlay: React.FC = () => {
   const [cursor, setCursor] = useState<Point>({ x: -100, y: -100 });
   const [dragStart, setDragStart] = useState<Point | null>(null);
   const [selection, setSelection] = useState<Rect | null>(null);
+  const [autoSuggestEnabled, setAutoSuggestEnabled] = useState(true);
+  const [suggestDepth, setSuggestDepth] = useState(0);
 
   const activeDisplay: OverlayDisplaySnapshot | null = useMemo(() => {
     if (!session || session.displays.length === 0) return null;
@@ -106,6 +167,9 @@ export const CaptureOverlay: React.FC = () => {
       setSelection(null);
       setPointerInside(false);
       setCursor({ x: -100, y: -100 });
+      setSuggestDepth(0);
+      clickedSuggestedRef.current = null;
+      lastWindowKeyRef.current = '';
     };
 
     const applySession = async (data: OverlaySessionData | null) => {
@@ -119,6 +183,9 @@ export const CaptureOverlay: React.FC = () => {
       setSelection(null);
       setPointerInside(false);
       setCursor({ x: -100, y: -100 });
+      setSuggestDepth(0);
+      clickedSuggestedRef.current = null;
+      lastWindowKeyRef.current = '';
       setViewedDisplayId(data.ownDisplayId);
 
       try {
@@ -193,7 +260,75 @@ export const CaptureOverlay: React.FC = () => {
     setViewedDisplayId(displayId);
     setDragStart(null);
     setSelection(null);
+    setSuggestDepth(0);
+    clickedSuggestedRef.current = null;
   }, []);
+
+  // Compute current hovered suggested area (in image coords & viewport coords)
+  const hoveredSuggestion = useMemo(() => {
+    if (!autoSuggestEnabled || !pointerInside || !activeDisplay || selection || dragStart) {
+      return null;
+    }
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const p = computePlacement(
+      vw,
+      vh,
+      activeDisplay.imageWidth,
+      activeDisplay.imageHeight,
+      isOwnDisplay,
+    );
+    if (
+      cursor.x < p.x ||
+      cursor.y < p.y ||
+      cursor.x > p.x + p.width ||
+      cursor.y > p.y + p.height
+    ) {
+      return null;
+    }
+    const scaleX = activeDisplay.imageWidth / Math.max(1, p.width);
+    const scaleY = activeDisplay.imageHeight / Math.max(1, p.height);
+    const imgX = (cursor.x - p.x) * scaleX;
+    const imgY = (cursor.y - p.y) * scaleY;
+
+    const { candidates, windowKey } = resolveSuggestedCandidates(activeDisplay, imgX, imgY);
+    if (candidates.length === 0) return null;
+
+    const effectiveDepth =
+      windowKey === lastWindowKeyRef.current ? suggestDepth % candidates.length : 0;
+    const chosen = candidates[effectiveDepth];
+    const vpRect: Rect = {
+      x: p.x + chosen.rect.x / scaleX,
+      y: p.y + chosen.rect.y / scaleY,
+      width: chosen.rect.width / scaleX,
+      height: chosen.rect.height / scaleY,
+    };
+
+    return {
+      imgRect: chosen.rect,
+      vpRect,
+      label: chosen.label,
+      candidateCount: candidates.length,
+      windowKey,
+    };
+  }, [
+    autoSuggestEnabled,
+    pointerInside,
+    activeDisplay,
+    isOwnDisplay,
+    selection,
+    dragStart,
+    cursor,
+    suggestDepth,
+    viewportTick,
+  ]);
+
+  useEffect(() => {
+    if (hoveredSuggestion && hoveredSuggestion.windowKey !== lastWindowKeyRef.current) {
+      lastWindowKeyRef.current = hoveredSuggestion.windowKey;
+      setSuggestDepth(0);
+    }
+  }, [hoveredSuggestion]);
 
   const viewportToImageRect = useCallback(
     (vpRect: Rect): Rect | null => {
@@ -235,6 +370,11 @@ export const CaptureOverlay: React.FC = () => {
         void window.bugshot.cancelRegionSelection();
         return;
       }
+      if (e.key === ' ' && hoveredSuggestion && hoveredSuggestion.candidateCount > 1) {
+        e.preventDefault();
+        setSuggestDepth((d) => d + 1);
+        return;
+      }
       if (e.key === 'Enter' && selection && activeDisplay) {
         e.preventDefault();
         const imgRect = viewportToImageRect(selection);
@@ -265,7 +405,7 @@ export const CaptureOverlay: React.FC = () => {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [selection, activeDisplay, session, switchDisplay, viewportToImageRect]);
+  }, [selection, activeDisplay, session, hoveredSuggestion, switchDisplay, viewportToImageRect]);
 
   // Draw frozen screen, scrim, crosshair, selection, and pixel loupe
   useEffect(() => {
@@ -306,11 +446,51 @@ export const CaptureOverlay: React.FC = () => {
     ctx.fillStyle = 'rgba(7, 10, 18, 0.52)';
     ctx.fillRect(0, 0, vw, vh);
 
-    // 3. Crosshair guide lines when pointer is on this monitor
-    if (pointerInside && !selection && cursor.x >= 0 && cursor.y >= 0) {
-      ctx.strokeStyle = 'rgba(129, 140, 248, 0.45)';
+    // 3. Smart suggested window/content area highlight (when hovering without dragging)
+    if (hoveredSuggestion && !selection) {
+      const { x, y, width, height } = hoveredSuggestion.vpRect;
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(x, y, width, height);
+      ctx.clip();
+      ctx.drawImage(bitmap, p.x, p.y, p.width, p.height);
+      ctx.restore();
+
+      ctx.strokeStyle = '#fb1c23';
+      ctx.lineWidth = 2;
+      ctx.strokeRect(x + 1, y + 1, Math.max(1, width - 2), Math.max(1, height - 2));
+
+      const dimLabel = `${hoveredSuggestion.imgRect.width} × ${hoveredSuggestion.imgRect.height} px · ${hoveredSuggestion.label} · Clique para capturar`;
+      ctx.font = '600 11.5px "Inter", "Segoe UI", system-ui, sans-serif';
+      const tw = ctx.measureText(dimLabel).width;
+      const pillW = tw + 18;
+      const pillH = 25;
+      const pillX = Math.max(8, Math.min(vw - pillW - 8, x + 8));
+      const pillY =
+        y >= pillH + 64
+          ? y - pillH - 6
+          : Math.min(vh - pillH - 10, Math.max(62, y + 8));
+
+      ctx.fillStyle = 'rgba(15, 18, 28, 0.92)';
+      ctx.beginPath();
+      ctx.roundRect(pillX, pillY, pillW, pillH, 7);
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(251, 28, 35, 0.65)';
       ctx.lineWidth = 1;
-      ctx.setLineDash([4, 4]);
+      ctx.stroke();
+
+      ctx.fillStyle = '#f8fafc';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(dimLabel, pillX + 9, pillY + pillH / 2 + 0.5);
+    }
+
+    // 4. Crosshair guide lines when pointer is on this monitor
+    if (pointerInside && !selection && cursor.x >= 0 && cursor.y >= 0) {
+      ctx.strokeStyle = hoveredSuggestion
+        ? 'rgba(255, 255, 255, 0.58)'
+        : 'rgba(129, 140, 248, 0.45)';
+      ctx.lineWidth = 1;
+      ctx.setLineDash(hoveredSuggestion ? [] : [4, 4]);
       ctx.beginPath();
       ctx.moveTo(cursor.x + 0.5, 0);
       ctx.lineTo(cursor.x + 0.5, vh);
@@ -320,7 +500,7 @@ export const CaptureOverlay: React.FC = () => {
       ctx.setLineDash([]);
     }
 
-    // 4. Crystal-clear selection cutout
+    // 5. Crystal-clear freeform selection cutout
     if (selection && selection.width > 1 && selection.height > 1) {
       const { x, y, width, height } = selection;
       ctx.save();
@@ -499,6 +679,7 @@ export const CaptureOverlay: React.FC = () => {
     pointerInside,
     cursor,
     selection,
+    hoveredSuggestion,
   ]);
 
   const handleMouseDown = (e: React.MouseEvent) => {
@@ -511,9 +692,10 @@ export const CaptureOverlay: React.FC = () => {
       void window.bugshot.focusOverlayDisplay(session.ownDisplayId);
     }
     const pt = { x: e.clientX, y: e.clientY };
+    clickedSuggestedRef.current = hoveredSuggestion ? hoveredSuggestion.imgRect : null;
     setPointerInside(true);
     setDragStart(pt);
-    setSelection({ x: pt.x, y: pt.y, width: 0, height: 0 });
+    setSelection(null);
   };
 
   const handleMouseMove = (e: React.MouseEvent) => {
@@ -521,14 +703,29 @@ export const CaptureOverlay: React.FC = () => {
     setPointerInside(true);
     setCursor(pt);
     if (dragStart) {
-      setSelection(normalizeRect(dragStart.x, dragStart.y, pt.x, pt.y));
+      if (Math.hypot(pt.x - dragStart.x, pt.y - dragStart.y) >= 6) {
+        setSelection(normalizeRect(dragStart.x, dragStart.y, pt.x, pt.y));
+      }
     }
   };
 
   const handleMouseUp = (e: React.MouseEvent) => {
     if (!dragStart || e.button !== 0 || !activeDisplay) return;
+    const dist = Math.hypot(e.clientX - dragStart.x, e.clientY - dragStart.y);
     const finalRect = normalizeRect(dragStart.x, dragStart.y, e.clientX, e.clientY);
+    const suggested = clickedSuggestedRef.current;
+    clickedSuggestedRef.current = null;
     setDragStart(null);
+
+    // Single click without dragging -> capture the highlighted suggested area immediately!
+    if (dist < 6 && suggested && suggested.width >= 6 && suggested.height >= 6) {
+      void window.bugshot.completeRegionSelection({
+        displayId: activeDisplay.displayId,
+        rect: suggested,
+      });
+      return;
+    }
+
     const imgRect = viewportToImageRect(finalRect);
     if (imgRect && imgRect.width >= 6 && imgRect.height >= 6) {
       void window.bugshot.completeRegionSelection({
@@ -554,6 +751,15 @@ export const CaptureOverlay: React.FC = () => {
       onMouseLeave={() => {
         if (!dragStart) {
           setPointerInside(false);
+        }
+      }}
+      onWheel={(e) => {
+        if (hoveredSuggestion && hoveredSuggestion.candidateCount > 1 && !dragStart) {
+          setSuggestDepth((d) =>
+            e.deltaY > 0
+              ? d + 1
+              : (d - 1 + hoveredSuggestion.candidateCount) % hoveredSuggestion.candidateCount,
+          );
         }
       }}
       onContextMenu={(e) => {
@@ -598,7 +804,11 @@ export const CaptureOverlay: React.FC = () => {
         )}
 
         <span className="overlay-hint">
-          {displays.length > 1 ? (
+          {autoSuggestEnabled ? (
+            <>
+              Clique na área destacada ou arraste · <kbd>Scroll</kbd> alternar · <kbd>Esc</kbd> cancelar
+            </>
+          ) : displays.length > 1 ? (
             <>
               Arraste ou mova entre telas · <kbd>Tab</kbd> alternar · <kbd>Esc</kbd> cancelar
             </>
@@ -608,6 +818,15 @@ export const CaptureOverlay: React.FC = () => {
             </>
           )}
         </span>
+
+        <button
+          type="button"
+          className={`overlay-btn ${autoSuggestEnabled ? 'overlay-btn-active' : ''}`}
+          onClick={() => setAutoSuggestEnabled((v) => !v)}
+          title="Ativar ou desativar sugestão automática de áreas ao passar o mouse"
+        >
+          Auto-área: {autoSuggestEnabled ? 'ON' : 'OFF'}
+        </button>
 
         <button
           type="button"

@@ -1,5 +1,6 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { EditorView } from './components/EditorView';
+import { ReleaseNotesModal } from './components/ReleaseNotesModal';
 import { SettingsModal } from './components/SettingsModal';
 import { TitleBar } from './components/TitleBar';
 import { WindowPickerModal } from './components/WindowPickerModal';
@@ -23,6 +24,8 @@ export const App: React.FC = () => {
   const [windowMode, setWindowMode] = useState<WindowLayoutMode>('compact');
   const [showWindowPicker, setShowWindowPicker] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
+  const [showReleaseNotes, setShowReleaseNotes] = useState(false);
+  const checkedReleaseNotesRef = useRef(false);
   const [settingsState, setSettingsState] = useState<SettingsStateResponse | null>(null);
   const [updateState, setUpdateState] = useState<UpdateState | null>(null);
   const [toast, setToast] = useState<string | null>(null);
@@ -119,6 +122,24 @@ export const App: React.FC = () => {
     [refreshCaptures],
   );
 
+  // Show Release Notes automatically once after updating to a new version
+  useEffect(() => {
+    if (checkedReleaseNotesRef.current || !settingsState) return;
+    checkedReleaseNotesRef.current = true;
+    const currentVer = settingsState.appVersion;
+    if (currentVer && settingsState.settings.lastSeenVersion !== currentVer) {
+      setShowReleaseNotes(true);
+    }
+  }, [settingsState]);
+
+  const handleCloseReleaseNotes = useCallback(() => {
+    setShowReleaseNotes(false);
+    const currentVer = settingsState?.appVersion;
+    if (currentVer && settingsState?.settings.lastSeenVersion !== currentVer) {
+      void handleUpdateSettings({ lastSeenVersion: currentVer });
+    }
+  }, [settingsState, handleUpdateSettings]);
+
   const handleResetSettings = useCallback(async () => {
     const nextState = await window.bugshot.resetSettings();
     setSettingsState(nextState);
@@ -211,6 +232,7 @@ export const App: React.FC = () => {
     <div className="app-shell">
       <TitleBar
         windowMode={windowMode}
+        appVersion={settingsState?.appVersion ?? '1.0.3'}
         onGoHome={() => {
           if (activeCapture) {
             setEditorCloseRequestTick((n) => n + 1);
@@ -307,14 +329,26 @@ export const App: React.FC = () => {
           onCheckUpdates={async () => {
             const next = await window.bugshot.checkForUpdates();
             setUpdateState(next);
+            if (next.message) showToast(next.message);
           }}
           onInstallUpdate={async () => {
             await window.bugshot.installUpdateNow();
+          }}
+          onOpenReleaseNotes={() => {
+            setShowSettings(false);
+            setShowReleaseNotes(true);
           }}
           onUpdate={handleUpdateSettings}
           onReset={handleResetSettings}
           onClose={() => setShowSettings(false)}
           onToast={showToast}
+        />
+      )}
+
+      {showReleaseNotes && (
+        <ReleaseNotesModal
+          version={settingsState?.appVersion ?? '1.0.3'}
+          onClose={handleCloseReleaseNotes}
         />
       )}
 

@@ -7,30 +7,36 @@ const root = resolve(import.meta.dirname, '..');
 const outdir = resolve(root, 'dist-electron');
 mkdirSync(outdir, { recursive: true });
 
-function compileWindowsHotkeyHelper() {
+function compileCSharpHelper(sourceRel, outputName, extraRefs = []) {
   if (process.platform !== 'win32') return;
-  const sourcePath = resolve(root, 'native/windows-hotkey/BugShotHotkey.cs');
-  const outputExe = resolve(outdir, 'bugshot-hotkey.exe');
+  const sourcePath = resolve(root, sourceRel);
+  const outputExe = resolve(outdir, outputName);
   if (!existsSync(sourcePath)) return;
 
   if (
     existsSync(outputExe) &&
     statSync(outputExe).mtimeMs >= statSync(sourcePath).mtimeMs
   ) {
-    console.log('Native Windows hotkey helper is up to date -> dist-electron/bugshot-hotkey.exe');
+    console.log(`Native Windows helper is up to date -> dist-electron/${outputName}`);
     return;
   }
 
   const windir = process.env.WINDIR || 'C:\\Windows';
-  const cscCandidates = [
-    resolve(windir, 'Microsoft.NET/Framework64/v4.0.30319/csc.exe'),
-    resolve(windir, 'Microsoft.NET/Framework/v4.0.30319/csc.exe'),
+  const frameworkDirs = [
+    resolve(windir, 'Microsoft.NET/Framework64/v4.0.30319'),
+    resolve(windir, 'Microsoft.NET/Framework/v4.0.30319'),
   ];
-  const cscPath = cscCandidates.find((p) => existsSync(p));
-  if (!cscPath) {
-    console.warn('Skipping bugshot-hotkey.exe build: .NET 4.x csc.exe not found.');
+  const frameworkDir = frameworkDirs.find((dir) => existsSync(resolve(dir, 'csc.exe')));
+  if (!frameworkDir) {
+    console.warn(`Skipping ${outputName} build: .NET 4.x csc.exe not found.`);
     return;
   }
+  const cscPath = resolve(frameworkDir, 'csc.exe');
+
+  const refArgs = extraRefs
+    .map((rel) => resolve(frameworkDir, rel))
+    .filter((p) => existsSync(p))
+    .map((p) => `/r:${p}`);
 
   execFileSync(
     cscPath,
@@ -39,12 +45,13 @@ function compileWindowsHotkeyHelper() {
       '/optimize+',
       '/target:winexe',
       '/platform:x64',
+      ...refArgs,
       `/out:${outputExe}`,
       sourcePath,
     ],
     { stdio: 'inherit' },
   );
-  console.log('Built native Windows hotkey helper -> dist-electron/bugshot-hotkey.exe');
+  console.log(`Built native Windows helper -> dist-electron/${outputName}`);
 }
 
 await Promise.all([
@@ -70,5 +77,10 @@ await Promise.all([
   }),
 ]);
 
-compileWindowsHotkeyHelper();
+compileCSharpHelper('native/windows-hotkey/BugShotHotkey.cs', 'bugshot-hotkey.exe');
+compileCSharpHelper('native/windows-regions/BugShotRegions.cs', 'bugshot-regions.exe', [
+  'WPF/UIAutomationClient.dll',
+  'WPF/UIAutomationTypes.dll',
+  'WPF/WindowsBase.dll',
+]);
 console.log('Built Electron main & preload into dist-electron/');

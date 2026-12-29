@@ -17,6 +17,7 @@ import {
 
 interface TitleBarProps {
   windowMode: WindowLayoutMode;
+  appVersion: string;
   onGoHome: () => void;
   onToggleWorkspaceExpand: () => void;
   onOpenSettings: () => void;
@@ -29,6 +30,7 @@ interface TitleBarProps {
 
 export const TitleBar: React.FC<TitleBarProps> = ({
   windowMode,
+  appVersion,
   onGoHome,
   onToggleWorkspaceExpand,
   onOpenSettings,
@@ -47,7 +49,7 @@ export const TitleBar: React.FC<TitleBarProps> = ({
         <button type="button" className="brand-chip" onClick={onGoHome} title="BugShot Workspace">
           <img src={bugshotLogo} alt="BugShot" className="brand-logo-img" />
           <span className="brand-name">BugShot</span>
-          {!isCompact && <span className="brand-pill">v1.0</span>}
+          {!isCompact && <span className="brand-pill">v{appVersion}</span>}
         </button>
       </div>
 

@@ -64,6 +64,7 @@ interface SettingsModalProps {
   updateState: UpdateState | null;
   onCheckUpdates: () => Promise<void>;
   onInstallUpdate: () => Promise<void>;
+  onOpenReleaseNotes: () => void;
   onUpdate: (patch: Partial<BugShotSettings>) => Promise<void>;
   onReset: () => Promise<void>;
   onClose: () => void;
@@ -75,6 +76,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   updateState,
   onCheckUpdates,
   onInstallUpdate,
+  onOpenReleaseNotes,
   onUpdate,
   onReset,
   onClose,
@@ -624,6 +626,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           : 'Verificar atualizações'}
                     </button>
                   )}
+                  <button
+                    type="button"
+                    className="btn btn-ghost"
+                    style={{ height: 28, fontSize: 12 }}
+                    onClick={onOpenReleaseNotes}
+                  >
+                    Ver novidades (v{state.appVersion})
+                  </button>
                 </div>
               </div>
             </div>

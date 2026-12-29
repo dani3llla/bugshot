@@ -34,7 +34,9 @@ export function loadSettingsSync(): BugShotSettings {
   let loaded: BugShotSettings = mergeSettings(DEFAULT_SETTINGS, {});
   if (existsSync(filePath)) {
     try {
-      const raw = JSON.parse(readFileSync(filePath, 'utf8')) as Partial<BugShotSettings>;
+      const raw = JSON.parse(
+        readFileSync(filePath, 'utf8').replace(/^\uFEFF/, ''),
+      ) as Partial<BugShotSettings>;
       loaded = mergeSettings(DEFAULT_SETTINGS, raw);
     } catch {
       loaded = mergeSettings(DEFAULT_SETTINGS, {});

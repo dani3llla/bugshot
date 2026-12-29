@@ -277,6 +277,11 @@ export interface WindowSourceInfo {
   appIconDataUrl: string | null;
 }
 
+export interface OverlaySuggestedWindow {
+  bounds: Rect;
+  panes: Rect[];
+}
+
 export interface OverlayDisplaySnapshot {
   displayId: number;
   index: number;
@@ -287,6 +292,8 @@ export interface OverlayDisplaySnapshot {
   scaleFactor: number;
   imageWidth: number;
   imageHeight: number;
+  workArea?: Rect;
+  suggestedWindows?: OverlaySuggestedWindow[];
 }
 
 export interface OverlaySessionData {
@@ -340,6 +347,7 @@ export interface BugShotSettings {
   capturesFolder: string;
   defaultExportFormat: 'png' | 'jpeg';
   defaultJpegQuality: number;
+  lastSeenVersion: string;
   qaDefaults: {
     enableFooterByDefault: boolean;
     defaultEnvironment: QaEnvironment;
@@ -366,6 +374,7 @@ export const DEFAULT_SETTINGS: BugShotSettings = {
   capturesFolder: '',
   defaultExportFormat: 'png',
   defaultJpegQuality: 0.92,
+  lastSeenVersion: '',
   qaDefaults: {
     enableFooterByDefault: false,
     defaultEnvironment: 'HML',
@@ -397,6 +406,7 @@ export interface SettingsStateResponse {
   shortcuts: ShortcutStatus;
   effectiveCapturesFolder: string;
   isPackaged: boolean;
+  appVersion: string;
   windowsHookStatus: NativeHookStatus;
   windowsHookAvailable: boolean;
 }
